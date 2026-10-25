@@ -63,4 +63,9 @@ void vbs_tx_distance(int32_t dist_dec, uint8_t dist_unit);
 // vbs_tx.cpp for the emit-side 0 -> kVbsLaneHidden (0xFF) hidden-slot remap.
 void vbs_tx_lanes(const uint8_t *lanes);
 
+// Posted speed limit (limit 0 = none, unit AA_SPEED_UNIT_*), written into the
+// HUD frame's speed-limit field. A change re-sends the frame in the current
+// sync generation. Kept across guidance STOP.
+void vbs_tx_speed_limit(uint8_t limit, uint8_t unit);
+
 #endif // LIBPATCH_BLMJCIAAPA_VBS_TX_H

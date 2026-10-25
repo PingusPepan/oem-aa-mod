@@ -20,7 +20,8 @@
 // (speed-limit) frames carry a real speed but a BLANK maneuver
 // (dirIcon=0). Android Auto, via the blmjciaapa svcnavi transport,
 // emits its own GuidanceChangedForHUD frames carrying a real maneuver
-// and the reserved sentinel speed (kAapSpeedSentinel = 0xFFFF). Both
+// and a tagged speed (0xFF00 | the AA limit, or kAapSpeedSentinel =
+// 0xFFFF for none; see Speed limit below). Both
 // streams converge on svcjcinavi's single sender thread and alternate
 // at the HUD: AAP maneuver, then NNG's blank-maneuver speed frame,
 // then AAP maneuver, ... — the maneuver arrow blinks (flicker).
@@ -30,17 +31,17 @@
 // We make every frame the HUD receives carry the SAME content
 // (AAP maneuver + OEM speed), so re-asserting it at the union of both
 // cadences is flicker-free (re-rendering identical content is
-// invisible). We discriminate the two streams by the sentinel speed
-// value and keep a little state (all touched only from the single
+// invisible). We discriminate the two streams by that speed tag and
+// keep a little state (all touched only from the single
 // sender thread, so no locking):
 //
-//   * AAP-origin frame (speed == sentinel): if it carries a real
+//   * AAP-origin frame (speed tagged): if it carries a real
 //     maneuver, remember its maneuver block and (re)arm the AAP-active
 //     window; if it is EMPTY (maneuver == 0, the blanking frame AAP
 //     sends when its guidance stops) clear AAP ownership so OEM frames
-//     resume passing through natively. Either way splice the
-//     remembered OEM speed in and forward.
-//   * OEM-origin frame (speed != sentinel): remember its speed, then —
+//     resume passing through natively. Either way splice in the speed
+//     limit (see Speed limit) and forward.
+//   * OEM-origin frame (speed not tagged): remember its speed, then —
 //     while AAP is active — overwrite its (blank) maneuver block with
 //     the remembered AAP maneuver and forward. NNG's frame now carries
 //     AAP's turn + its own speed, identical to AAP's own frames. We do
@@ -68,9 +69,22 @@
 //     spliced street rides on the current generation's sync and still
 //     matches the (also-spliced) maneuver frame.
 //
-// If the card is out, NNG never runs, this process never exists, and
-// the library is simply never loaded. If AAP is not active, the OEM
-// frames pass through untouched (native behaviour).
+// === Speed limit =============================================
+//
+// AAP frames may carry the Android Auto speed limit (speedLimit =
+// 0xFF00 | limit; the plain sentinel means none). Every forwarded frame,
+// AAP or OEM, gets the AA limit while it is current and the OEM limit
+// otherwise, so everything downstream sees it as the nav limit. It is
+// current for AA_SPLIMIT_TTL_S after the last AAP frame that carried it.
+//
+// A limit change without AA guidance arrives as an empty AAP frame while
+// AAP does not own the display. It is a refresh, not a stop: the last OEM
+// maneuver and street are re-asserted around it, so nothing blinks.
+//
+// Without the card NNG never runs and only AAP frames arrive. While AAP
+// is not active, OEM frames pass through with only the speed limit
+// spliced in; with aa_speed_limit = false that is their own limit, so
+// they pass unchanged (native behaviour).
 
 #define LOG_TAG "MERGE"
 #include "log.h"
@@ -78,6 +92,7 @@
 #include "../common/preload.h"
 #include "../common/string_safe.h"
 #include "../common/oem/vbs_navi_hud.h"
+#include "../common/aa_nav16_msg.h"
 
 #include <dlfcn.h>
 #include <time.h>
@@ -132,8 +147,16 @@ constexpr uintptr_t   kOffCurrentStreetName = 0x000aab98;  // current_StreetName
 // timeout is only a safety net for the case where AAP dies without
 // sending its blanking frame (e.g. the jciAAPA process crashes) — long
 // enough never to expire mid-drive, short enough to eventually hand
-// the HUD back to OEM nav. time() (1 s granularity, libc — no librt).
+// the HUD back to OEM nav. time(), 1 s granularity.
 constexpr time_t kAapTimeoutSec = 5 * 60;
+
+// Monotonic seconds: the wall clock jumps when it is set from GPS.
+time_t mono_sec()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
 
 typedef int (*SetFn)(void *, VbsNaviHudDisplay *, void *, void *, void *);
 typedef int (*Msg2Fn)(void *, VbsNaviHudMsg2 *, void *, void *, void *);
@@ -167,7 +190,11 @@ time_t   g_aap_last   = 0;
 //   REPLACE — OEM-origin strip while AAP active: overwrite its street
 //             with the captured AAP street, pass.
 //   PASSTHROUGH — AAP idle (or the AAP blanking frame): pass untouched.
-enum StreetAction { STREET_PASSTHROUGH, STREET_CAPTURE, STREET_REPLACE };
+//   OEM_CAPTURE — OEM-origin strip while AAP idle: remember it, pass.
+//   OEM_RESTORE — speed-limit refresh while AAP idle: re-assert the last
+//             OEM street, pass.
+enum StreetAction { STREET_PASSTHROUGH, STREET_CAPTURE, STREET_REPLACE,
+                    STREET_OEM_CAPTURE, STREET_OEM_RESTORE };
 StreetAction g_street_action = STREET_PASSTHROUGH;
 
 // Captured AAP street name (from the AAP-origin Msg2). The real setter
@@ -184,6 +211,17 @@ char g_aap_street[128] = { 0 };
 // AAP-origin discriminator and must never appear on a forwarded frame.
 uint16_t g_oem_speed  = 0;
 uint8_t  g_oem_sunit  = 0;
+
+// Last OEM maneuver block and street, for speed-limit refreshes.
+uint32_t g_oem_man    = 0;
+uint16_t g_oem_dist   = 0;
+uint8_t  g_oem_dunit  = 0;
+char     g_oem_street[128] = { 0 };
+
+// AA speed limit (0 = none), its unit, and when it was set.
+uint16_t g_aa_speed   = 0;
+uint8_t  g_aa_sunit   = 0;
+time_t   g_aa_last    = 0;
 
 void ensure_gate()
 {
@@ -265,6 +303,23 @@ bool aap_active()
     return g_have_aap && (time(nullptr) - g_aap_last) <= kAapTimeoutSec;
 }
 
+bool aa_limit_fresh()
+{
+    return g_aa_speed != 0 && mono_sec() - g_aa_last <= AA_SPLIMIT_TTL_S;
+}
+
+// The limit this frame should show: AA when current, else OEM.
+void splice_speed(VbsNaviHudDisplay *disp)
+{
+    if (aa_limit_fresh()) {
+        disp->displaySpeedLimit = g_aa_speed;
+        disp->displaySpeedUnit  = g_aa_sunit;
+    } else {
+        disp->displaySpeedLimit = g_oem_speed;
+        disp->displaySpeedUnit  = g_oem_sunit;
+    }
+}
+
 } // namespace
 
 // Exported PLT shadows. Default visibility so the loader binds
@@ -286,8 +341,33 @@ int VBS_NAVI_SetHUDDisplayMsgReq(void *conn, VbsNaviHudDisplay *disp,
         return g_real_set ? g_real_set(conn, disp, unused, cb, user) : 0;
     }
 
-    if (disp->displaySpeedLimit == kAapSpeedSentinel) {
-        if (disp->nextManeuverInfo == 0) {
+    // With aa_speed_limit off, only the plain sentinel marks an AAP frame,
+    // as before the feature.
+    const bool aap_frame = libpatch_config::aa_speed_limit_enabled()
+                               ? aap_speed_is_tagged(disp->displaySpeedLimit)
+                               : disp->displaySpeedLimit == kAapSpeedSentinel;
+    if (aap_frame) {
+        // Every AAP frame carries the AA limit; none clears it.
+        uint16_t aa = aap_speed_limit(disp->displaySpeedLimit);
+        if (aa != g_aa_speed) {
+            LOGD("AA speed limit %u -> %u (unit %u)", static_cast<unsigned>(g_aa_speed),
+                 static_cast<unsigned>(aa), static_cast<unsigned>(disp->displaySpeedUnit));
+        }
+        g_aa_speed = aa;
+        g_aa_sunit = disp->displaySpeedUnit;
+        g_aa_last  = mono_sec();
+
+        if (disp->nextManeuverInfo == 0 && !g_have_aap &&
+            libpatch_config::aa_speed_limit_enabled()) {
+            // Empty AAP frame while AAP is idle: a speed-limit refresh.
+            // Re-assert the last OEM maneuver and street.
+            disp->nextManeuverInfo = g_oem_man;
+            disp->distanceValue    = g_oem_dist;
+            disp->distanceUnit     = g_oem_dunit;
+            g_street_action        = STREET_OEM_RESTORE;
+            LOGV("AAP limit refresh (AAP idle): OEM man=%u dist=%u",
+                 static_cast<unsigned>(g_oem_man), static_cast<unsigned>(g_oem_dist));
+        } else if (disp->nextManeuverInfo == 0) {
             // Empty AAP frame: AAP guidance has stopped and wants its
             // maneuver cleared. Relinquish ownership so subsequent OEM
             // frames pass through natively again. Let this blank frame
@@ -307,21 +387,27 @@ int VBS_NAVI_SetHUDDisplayMsgReq(void *conn, VbsNaviHudDisplay *disp,
             // The strip that follows is AAP's street: capture it.
             g_street_action = STREET_CAPTURE;
 
-            LOGV("AAP frame: man=%u dist=%u  splice speed=0x%x unit=%u",
+            LOGV("AAP frame: man=%u dist=%u  splice speed=%u (%s) unit=%u",
                  static_cast<unsigned>(g_aap_man), static_cast<unsigned>(g_aap_dist),
-                 static_cast<unsigned>(g_oem_speed), static_cast<unsigned>(g_oem_sunit));
+                 static_cast<unsigned>(aa_limit_fresh() ? g_aa_speed : g_oem_speed),
+                 aa_limit_fresh() ? "AA" : "OEM",
+                 static_cast<unsigned>(aa_limit_fresh() ? g_aa_sunit : g_oem_sunit));
         }
 
-        // Splice the remembered OEM speed into the AAP frame either way.
-        disp->displaySpeedLimit = g_oem_speed;
-        disp->displaySpeedUnit  = g_oem_sunit;
+        // Splice the limit in either way.
+        splice_speed(disp);
     } else {
-        // OEM-origin frame: remember its speed; while AAP is active,
-        // overwrite its (blank) maneuver with AAP's so it stops
-        // blanking and becomes an identical re-assertion. text_ID3 is
-        // left as svcjcinavi computed it.
+        // OEM-origin frame: remember its speed and maneuver; while AAP
+        // is active, overwrite its (blank) maneuver with AAP's so it
+        // stops blanking and becomes an identical re-assertion. text_ID3
+        // is left as svcjcinavi computed it. The AA limit wins while
+        // current.
         g_oem_speed = disp->displaySpeedLimit;
         g_oem_sunit = disp->displaySpeedUnit;
+        g_oem_man   = disp->nextManeuverInfo;
+        g_oem_dist  = disp->distanceValue;
+        g_oem_dunit = disp->distanceUnit;
+        splice_speed(disp);
 
         if (aap_active()) {
             disp->nextManeuverInfo = g_aap_man;
@@ -333,7 +419,9 @@ int VBS_NAVI_SetHUDDisplayMsgReq(void *conn, VbsNaviHudDisplay *disp,
                  static_cast<unsigned>(g_oem_speed), static_cast<unsigned>(g_oem_sunit),
                  static_cast<unsigned>(g_aap_man), static_cast<unsigned>(g_aap_dist));
         } else {
-            g_street_action = STREET_PASSTHROUGH;
+            // Kept for speed-limit refreshes only.
+            g_street_action = libpatch_config::aa_speed_limit_enabled() ? STREET_OEM_CAPTURE
+                                                                        : STREET_PASSTHROUGH;
             LOGV("OEM frame (AAP idle): speed=0x%x unit=%u — passthrough",
                  static_cast<unsigned>(g_oem_speed), static_cast<unsigned>(g_oem_sunit));
         }
@@ -385,6 +473,12 @@ int VBS_NAVI_TMC_SetHUD_Display_Msg2(void *conn, VbsNaviHudMsg2 *msg2,
     } else if (g_street_action == STREET_REPLACE) {
         msg2->guidancePointName = g_aap_street;
         LOGV("Msg2 replace: OEM strip -> AAP street \"%s\"", g_aap_street);
+    } else if (g_street_action == STREET_OEM_CAPTURE) {
+        libpatch::copy_utf8_truncated(g_oem_street, sizeof(g_oem_street),
+                                      msg2->guidancePointName);
+    } else if (g_street_action == STREET_OEM_RESTORE) {
+        msg2->guidancePointName = g_oem_street;
+        LOGV("Msg2 restore: OEM street \"%s\" (limit refresh)", g_oem_street);
     }
 
     return g_real_msg2(conn, msg2, unused, cb, user);

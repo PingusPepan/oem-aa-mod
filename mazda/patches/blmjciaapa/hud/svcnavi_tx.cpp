@@ -9,10 +9,11 @@
 // our guidance to the HUD ECU as the single frame writer.
 //
 // See svcnavi_tx.h for the rationale, the signal signature, and
-// why this transport requires svcjcinavi (nav SD card) to be present.
+// why it goes through svcjcinavi.
 //
 // Structure intentionally mirrors vbs_tx.cpp: a seqlock-protected
-// latest-wins snapshot written by the SDK callback thread, drained
+// latest-wins snapshot written by the SDK callback thread (and the
+// speed-limit receiver), drained
 // by a dedicated sender thread that owns the OEM connection. Only the
 // output stage differs — we build and emit the D-Bus signal with raw
 // libdbus-1 (exactly as the NNG engine does), NOT through libjcidbus.
@@ -32,6 +33,7 @@
 #include "../oem/libdbus.h"
 #include "../../common/oem/vbs_navi_hud.h"   // kAapSpeedSentinel (shared with svcjcinavi)
 #include "common/thread_util.h"
+#include "common/aa_nav16_msg.h"             // AA_SPEED_UNIT_*
 
 #include <condition_variable>
 #include <cstdlib>
@@ -56,30 +58,34 @@ constexpr const char *kSignalPath   = "/com/NNG/Api/Server";
 constexpr const char *kSignalIface  = "com.NNG.Api.Server.Guidance";
 constexpr const char *kSignalMember = "GuidanceChangedForHUD";
 
-// Reserved speedLimit value marking a frame as AAP-originated lives in
-// common/oem/vbs_navi_hud.h (kAapSpeedSentinel) so the svcjcinavi merge
-// patch keys on the exact same value. On the GuidanceChangedForHUD
-// wire the speedLimit arg is int32; 0xFFFF round-trips unchanged.
+// The speedLimit tag marking a frame as AAP-originated (kAapSpeedTagMask |
+// limit, kAapSpeedSentinel for none) lives in common/oem/vbs_navi_hud.h, so
+// the svcjcinavi merge keys on the exact same values. On the
+// GuidanceChangedForHUD wire the speedLimit arg is int32; the tag
+// round-trips unchanged.
 
 // map_distance_unit() (distance-unit enum) comes from hud_nav.h, shared with
 // the vbs transport. The turn-icon mapping (kTurnIcons / compute_turn_icon) now
 // lives in hud.cpp — this transport receives an already-resolved glyph.
 
 // === Shared snapshot (seqlock-protected) ======================
-// Single producer (SDK cb), single consumer (sender thread). Same
-// pattern as vbs_tx.cpp.
+// Writers serialised by g_write_mu (SDK callback thread, nav16
+// receiver), single consumer (sender thread). Same pattern as vbs_tx.cpp.
 struct NaviSnapshot {
     char     road_name[64];
     uint32_t dir_icon;       // Mazda HUD maneuver glyph (resolved by hud.cpp)
     int32_t  distance_dec;   // value * 10
     uint8_t  distance_unit;  // mapped to Mazda enum
     uint8_t  lanes[8];       // OEM lane codes: 0=hidden, 1..70 (svcjcinavi maps code->glyph)
+    uint8_t  speed_limit;    // posted speed limit, 0 = none
+    uint8_t  speed_unit;     // AA_SPEED_UNIT_*
 };
 
 NaviSnapshot            g_snapshot = {};
 std::atomic<uint32_t>   g_seq{0};
 std::condition_variable g_cv;
 std::mutex              g_cv_mu;
+std::mutex              g_write_mu;
 std::atomic<bool>       g_active{false};
 std::atomic<bool>       g_stop{false};
 
@@ -94,16 +100,37 @@ bool append_i32(DBusMessageIter *iter, int32_t value)
     return dbus_message_iter_append_basic(iter, DBUS_TYPE_INT32, &value) != 0;
 }
 
+// GuidanceChangedForHUD speedUnit codes; svcjcinavi maps them to the HUD
+// frame's km/h (2) and mph (1).
+constexpr int32_t kSignalUnitKmh = 3;
+constexpr int32_t kSignalUnitMph = 2;
+
+// speedLimit/speedUnit: the AAP tag with the limit in the low byte, or the
+// plain sentinel when there is none.
+void speed_fields(uint8_t limit, uint8_t unit, int32_t *speed, int32_t *speed_unit)
+{
+    if (limit == 0 || limit == 0xFF) {
+        *speed      = kAapSpeedSentinel;
+        *speed_unit = 0;
+        return;
+    }
+    *speed      = static_cast<int32_t>(kAapSpeedTagMask | limit);
+    *speed_unit = unit == AA_SPEED_UNIT_MPH ? kSignalUnitMph : kSignalUnitKmh;
+}
+
 // Emit one GuidanceChangedForHUD signal. Signature iiisiiiiiiiiii:
 //   dirIcon, maneuverDist, distUnit, streetName,
-//   speedLimit(=sentinel), speedUnit, lane0..lane7.
+//   speedLimit(=AAP tag), speedUnit, lane0..lane7.
 // Built and sent with raw libdbus-1 on our private connection, the
 // way the NNG engine emits it (libjcidbus's signal_send would reject
 // a signal we don't serve).
 void emit_guidance(uint32_t dir_icon, int32_t maneuver_dist,
                    int32_t dist_unit, const char *street,
-                   const uint8_t *lanes)
+                   const uint8_t *lanes, uint8_t speed_limit, uint8_t speed_unit)
 {
+    int32_t speed, sunit;
+    speed_fields(speed_limit, speed_unit, &speed, &sunit);
+
     void *msg = dbus_message_new_signal(kSignalPath, kSignalIface, kSignalMember);
     if (msg == nullptr) {
         LOGE("svcnavi sender: dbus_message_new_signal failed (OOM?)");
@@ -119,8 +146,8 @@ void emit_guidance(uint32_t dir_icon, int32_t maneuver_dist,
     ok = ok && append_i32(&it, maneuver_dist);
     ok = ok && append_i32(&it, dist_unit);
     ok = ok && (dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &s) != 0);
-    ok = ok && append_i32(&it, kAapSpeedSentinel); // speedLimit
-    ok = ok && append_i32(&it, 0);                 // speedUnit
+    ok = ok && append_i32(&it, speed);             // speedLimit (AAP tag)
+    ok = ok && append_i32(&it, sunit);             // speedUnit
     // lane0..7: the Mazda lane bytes verbatim. Our canonical hidden code is 0,
     // which is exactly what GuidanceChangedForHUD wants for an empty slot (its
     // handler validates each lane arg to 0..0x46), so no remap is needed.
@@ -140,7 +167,7 @@ void emit_guidance(uint32_t dir_icon, int32_t maneuver_dist,
         LOGV("svcnavi sender: GuidanceChangedForHUD dirIcon=%u dist=%d unit=%d "
              "street=\"%s\" speedLimit=0x%x",
              static_cast<unsigned>(dir_icon), maneuver_dist, dist_unit, s,
-             static_cast<unsigned>(kAapSpeedSentinel));
+             static_cast<unsigned>(speed));
     }
     dbus_message_unref(msg);
 }
@@ -161,7 +188,9 @@ void send_one(const NaviSnapshot &cur)
                   cur.distance_dec,
                   cur.distance_unit,
                   cur.road_name,
-                  cur.lanes);
+                  cur.lanes,
+                  cur.speed_limit,
+                  cur.speed_unit);
 }
 
 // Bring up the service-bus connection on the sender thread. Returns
@@ -216,7 +245,7 @@ void sender_teardown()
     // Emit a zeroed guidance frame so svcjcinavi blanks the HUD
     // instead of holding our last maneuver. dirIcon 0, dist 0, empty
     // street, no lanes; sentinel speed still marks it as ours.
-    emit_guidance(0, 0, 0, "", nullptr);
+    emit_guidance(0, 0, 0, "", nullptr, 0, 0);
     LOGD("svcnavi sender: sent blanking GuidanceChangedForHUD");
 
     // Private connections must be closed before the final unref.
@@ -271,9 +300,25 @@ void *sender_main(void *)
     return nullptr;
 }
 
-inline void seqlock_begin() { g_seq.fetch_add(1, std::memory_order_acq_rel); }
+// Writers (the AA callback thread and the nav16 receiver) take g_write_mu,
+// so the seqlock only ever sees one writer at a time.
+inline void seqlock_begin() { g_write_mu.lock();
+                              g_seq.fetch_add(1, std::memory_order_acq_rel); }
+// The empty g_cv_mu section orders the wake-up after the sender's predicate
+// check, so a write never lands between that check and its wait.
 inline void seqlock_end()   { g_seq.fetch_add(1, std::memory_order_acq_rel);
+                              g_write_mu.unlock();
+                              { std::lock_guard<std::mutex> lk(g_cv_mu); }
                               g_cv.notify_one(); }
+
+// A new session starts from an empty snapshot, as after boot: nothing from
+// the previous one is re-sent. Called before the sender thread exists.
+void snapshot_reset()
+{
+    std::lock_guard<std::mutex> lk(g_write_mu);
+    g_snapshot = NaviSnapshot();
+    g_seq.store(0, std::memory_order_release);
+}
 
 std::atomic<uint32_t> g_dropped_inactive{0};
 
@@ -300,6 +345,7 @@ void svcnavi_tx_start(void)
 
     g_stop.store(false, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
+    snapshot_reset();
 
     if (preload_thread_create(&g_sender_thread, sender_main, nullptr) != 0) {
         LOGC("svcnavi_tx_start: failed to spawn sender thread");
@@ -335,10 +381,13 @@ void svcnavi_tx_status(uint32_t status)
     }
 
     if (status != 1u) {
-        // STOP (or any non-START): zero the snapshot so send_one
-        // emits a blanking signal.
+        // STOP (or any non-START): zero the guidance so send_one emits a
+        // blanking signal. The speed limit is not route state; keep it.
         seqlock_begin();
+        uint8_t limit = g_snapshot.speed_limit, unit = g_snapshot.speed_unit;
         std::memset(&g_snapshot, 0, sizeof(g_snapshot));
+        g_snapshot.speed_limit = limit;
+        g_snapshot.speed_unit  = unit;
         seqlock_end();
     } else {
         g_cv.notify_one();
@@ -372,6 +421,18 @@ void svcnavi_tx_distance(int32_t dist_dec, uint8_t dist_unit)
     seqlock_begin();
     g_snapshot.distance_dec  = dist_dec;
     g_snapshot.distance_unit = dist_unit;
+    seqlock_end();
+}
+
+// The limit is state, not an event: it is stored even before the sender is
+// active, which then sends it.
+void svcnavi_tx_speed_limit(uint8_t limit, uint8_t unit)
+{
+    // Any snapshot write re-emits the current frame, so a limit change
+    // reaches the HUD with or without a route.
+    seqlock_begin();
+    g_snapshot.speed_limit = limit;
+    g_snapshot.speed_unit  = unit;
     seqlock_end();
 }
 

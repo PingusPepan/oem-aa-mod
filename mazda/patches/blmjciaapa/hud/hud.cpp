@@ -19,7 +19,7 @@
 //                                      no navigation SD card.
 //   * svcnavi (svcnavi_tx.{h,cpp})   — emits GuidanceChangedForHUD to
 //                                      svcjcinavi, which forwards as the single
-//                                      HUD-frame writer. Needs the nav SD card.
+//                                      HUD-frame writer.
 // Both backends are compiled in; the active one is chosen at RUNTIME
 // from libpatch.conf (hud_transport=svcnavi|vbs), defaulting to svcnavi.
 // See config.{h,cpp}.
@@ -29,9 +29,12 @@
 #include "hud_nav.h"    // compute_turn_icon() — AA turn fields -> Mazda HUD glyph
 #include "hud_lane.h"   // oem_lane_code_for_aa — AA lanes -> OEM lane codes
 #include "common/string_safe.h"
+#include "common/aa_nav16_msg.h"   // AA_SPEED_UNIT_*
+#include "../tsr/tsr_nav.h"       // tsr_speed_unit()
 
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 namespace {
 
@@ -46,6 +49,7 @@ struct HudTransportOps {
     void (*next_turn)(const char *road, uint32_t icon);
     void (*distance)(int32_t dist_dec, uint8_t dist_unit);
     void (*lanes)(const uint8_t *codes);             // raw setter; fed by emit_lane_codes
+    void (*speed_limit)(uint8_t limit, uint8_t unit); // posted speed limit
 };
 
 // Per-transport next_turn adapters. Today both just forward the resolved glyph +
@@ -79,10 +83,12 @@ void nav16_encode_lane_codes(const AaLane *lanes, int n, uint8_t out[HUD_NAV16_M
 const HudTransportOps kSvcnaviOps = {
     &svcnavi_tx_start, &svcnavi_tx_stop, &svcnavi_tx_status,
     &svcnavi_next_turn_adapter, &svcnavi_tx_distance, &svcnavi_tx_lanes,
+    &svcnavi_tx_speed_limit,
 };
 const HudTransportOps kVbsOps = {
     &vbs_tx_start, &vbs_tx_stop, &vbs_tx_status,
     &vbs_next_turn_adapter, &vbs_tx_distance, &vbs_tx_lanes,
+    &vbs_tx_speed_limit,
 };
 
 // The active backend. Bound once in hud_tx_start() (the first transport
@@ -559,9 +565,9 @@ void our_nav_cb(void *user_ctx, void *hdr36)
     // the flag set but the 1.6 chain broken (shim not preloaded, byte-verify
     // aborted, phone declined) the phone keeps speaking 1.5 and these
     // callbacks are the only guidance there is — dropping them would leave
-    // the HUD dark. A session speaks one protocol, so the two snapshot
-    // writers still never race (the seqlock is SPSC); the latch just picks
-    // the producer per session.
+    // the HUD dark. A session speaks one protocol, so the latch just picks
+    // the guidance producer per session (the transports serialise every
+    // snapshot writer, the speed limit included).
     if (hud_nav16_rx_seen()) return;
 
     const uint32_t tag = *static_cast<const uint32_t *>(hdr36);
@@ -849,22 +855,73 @@ static void nav16_on_status(const AaStatus *s)
     }
 }
 
+// Last speed limit forwarded. Touched by the rx thread, and by session
+// start/stop while it is not running. kSplimitUnsent (never a limit: the
+// receiver accepts 0 and 5..250) makes the first value of a session go out
+// even when it is 0, so a limit an earlier session left on the HUD (kept
+// there across a restart of this process) is cleared.
+static const uint8_t kSplimitUnsent = 0xFF;
+static uint8_t g_splimit_value = kSplimitUnsent;
+static uint8_t g_splimit_unit  = 0;
+static time_t  g_splimit_sent  = 0;   // monotonic s; 0 = nothing forwarded yet
+
+static time_t mono_sec()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
+
+// The receiver carries GAL 1.6 frames and aa_splimit messages.
+static bool nav16_rx_wanted()
+{
+    return libpatch_config::use_protocol_v1_6() || libpatch_config::aa_speed_limit_enabled();
+}
+
+void hud_feed_speed_limit(uint8_t limit, uint8_t unit)
+{
+    if (!libpatch_config::aa_speed_limit_enabled()) {
+        return;
+    }
+    // The unit follows the country the car is in.
+    if (unit == 0) {
+        unit = tsr_speed_unit();
+    }
+    // Forward on change. While a limit is shown, refresh it so the merge
+    // keeps treating it as current; "none" needs no refresh.
+    const time_t now = mono_sec();
+    const bool same = limit == g_splimit_value && (limit == 0 || unit == g_splimit_unit);
+    if (same && (limit == 0 || now - g_splimit_sent < AA_SPLIMIT_REFRESH_S)) {
+        return;
+    }
+    if (limit != g_splimit_value || unit != g_splimit_unit) {
+        LOGD("speed limit: AA %u (unit %u) -> HUD", static_cast<unsigned>(limit),
+             static_cast<unsigned>(unit));
+    }
+    g_splimit_value = limit;
+    g_splimit_unit  = unit;
+    g_splimit_sent  = now;
+    g_tx->speed_limit(limit, unit);
+}
+
 void hud_post_aap_create_session(void)
 {
     hud_tx_start();
     if (hud_distance_filter_enabled()) legacy_filter_reset();
-    // Start the GAL 1.6 receiver only when that protocol is enabled — otherwise
-    // the aap_service shim never sends and the socket would idle for nothing.
-    // rx_start registers our decode callbacks before spawning the thread, so the
-    // first frame it feeds already has a destination.
-    if (libpatch_config::use_protocol_v1_6()) {
+    g_splimit_value = kSplimitUnsent;
+    g_splimit_unit  = 0;
+    g_splimit_sent  = 0;
+    // Start the receiver only when something will send to it. rx_start
+    // registers our decode callbacks before spawning the thread, so the first
+    // frame it feeds already has a destination.
+    if (nav16_rx_wanted()) {
         hud_nav16_rx_start(&nav16_on_guidance, &nav16_on_position, &nav16_on_status);
     }
 }
 
 void hud_pre_aap_destroy_session(void)
 {
-    if (libpatch_config::use_protocol_v1_6()) {
+    if (nav16_rx_wanted()) {
         hud_nav16_rx_stop();          // joins the rx thread + detaches the sink
     }
     hud_tx_stop();

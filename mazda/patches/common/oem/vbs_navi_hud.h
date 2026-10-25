@@ -50,4 +50,20 @@ struct VbsNaviHudMsg2 {
 // int32; 65535 round-trips into this uint16 field unchanged.
 static const uint16_t kAapSpeedSentinel = 0xFFFF;
 
+// An AAP-origin frame can carry the Android Auto speed limit as 0xFF00 | limit:
+// the high byte still marks the origin, a low byte of 0xFF (the plain
+// sentinel) means no limit.
+static const uint16_t kAapSpeedTagMask = 0xFF00;
+
+static inline bool aap_speed_is_tagged(uint16_t v)
+{
+    return (v & kAapSpeedTagMask) == kAapSpeedTagMask;
+}
+
+// Limit carried by a tagged value; 0 = none.
+static inline uint16_t aap_speed_limit(uint16_t v)
+{
+    return (v & 0xFFu) == 0xFFu ? 0 : (v & 0xFFu);
+}
+
 #endif  // LIBPATCH_COMMON_OEM_VBS_NAVI_HUD_H
