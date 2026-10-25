@@ -11,8 +11,9 @@
 //
 // On every 0x500 / 0x501 / 0x502 event the SDK delivers to hud.cpp,
 // hud.cpp calls one of the `vbs_tx_*` push functions in vbs_tx.h.
-// Those run on the SDK protobuf-decode thread and MUST NOT block,
-// so all they do here is:
+// Those run on the SDK protobuf-decode thread and must stay short:
+// they wait at most for another writer's few-field update (the
+// speed-limit receiver), so all they do here is:
 //
 //   1. Grab a seqlock-protected snapshot struct (g_snapshot).
 //   2. Write the new fields into it.
@@ -44,6 +45,7 @@
 #include "../oem/libjcivbsnaviclient.h"
 #include "common/string_safe.h"
 #include "common/thread_util.h"
+#include "common/aa_nav16_msg.h"   // AA_SPEED_UNIT_*
 
 #include <chrono>
 #include <condition_variable>
@@ -74,28 +76,36 @@ constexpr const char *kBusName = "com.jci.aapa.hud";
 // snapshot hidden value is OEM_LANE_NONE (0); we remap 0 -> this at emit.
 constexpr uint8_t kVbsLaneHidden = 0xFF;
 
+// HUD frame speed-limit units (displaySpeedUnit).
+constexpr uint8_t kHudUnitKmh = 2;
+constexpr uint8_t kHudUnitMph = 1;
+
 // map_distance_unit() (distance-unit enum) comes from hud_nav.h, shared with
 // the svcnavi transport. The turn-icon mapping (kTurnIcons / compute_turn_icon)
 // now lives in hud.cpp — this transport receives an already-resolved glyph.
 
 // === Shared snapshot (seqlock-protected) ======================
 //
-// Single producer (the AAP cb), single consumer (the sender
-// thread). g_seq is the seqlock: even = consistent / readable,
-// odd = write in progress. We never block writers, never block
-// readers; readers retry on torn snapshots.
+// Writers (the AAP callback, the nav16 receiver) are serialised by
+// g_write_mu; one consumer (the sender thread). g_seq is the seqlock:
+// even = consistent / readable, odd = write in progress. Readers never
+// block; they retry on torn snapshots.
 struct NaviSnapshot {
     char     road_name[64];      // NUL-terminated UTF-8
     uint32_t dir_icon;           // Mazda HUD maneuver glyph (resolved by hud.cpp)
     int32_t  distance_dec;       // value * 10 (one decimal place)
     uint8_t  distance_unit;      // ALREADY mapped to Mazda enum
     uint8_t  lanes[8];           // OEM lane codes: 0=hidden, 1..70 (mapped to glyphs at emit)
+    uint8_t  speed_limit;        // posted speed limit, 0 = none
+    uint8_t  speed_unit;         // AA_SPEED_UNIT_*
+    uint8_t  speed_set;          // 1 once a limit (0 included) was given this session
 };
 
 NaviSnapshot           g_snapshot   = {};
 std::atomic<uint32_t>  g_seq{0};
 std::condition_variable g_cv;
 std::mutex             g_cv_mu;
+std::mutex             g_write_mu;
 std::atomic<bool>      g_active{false};   // sender pipeline live: producers may write
 std::atomic<bool>      g_stop{false};     // stop requested: sender thread should wind down
 
@@ -173,9 +183,15 @@ void send_one(const NaviSnapshot &cur,
     bool event_changed = (std::strncmp(cur.road_name, prev.road_name,
                                        sizeof(cur.road_name)) != 0) ||
                          (cur_icon != prev_icon);
+    // A speed-limit change is a tick like distance: same sync generation.
+    // The first limit of a session is sent even when it is 0: the HUD may
+    // still show one from before a restart of this process.
     bool distance_changed = event_changed ||
                             cur.distance_dec  != prev.distance_dec  ||
-                            cur.distance_unit != prev.distance_unit;
+                            cur.distance_unit != prev.distance_unit ||
+                            cur.speed_limit   != prev.speed_limit   ||
+                            cur.speed_unit    != prev.speed_unit    ||
+                            cur.speed_set     != prev.speed_set;
 
     // Lanes ride a SEPARATE OEM method (SetRecommLaneReq, see below). The
     // snapshot already holds Mazda lane bytes (hud.cpp encoded them; 0=hidden),
@@ -228,8 +244,10 @@ void send_one(const NaviSnapshot &cur,
         disp.nextManeuverInfo  = cur_icon;
         disp.distanceValue     = static_cast<uint16_t>(cur.distance_dec);
         disp.distanceUnit      = cur.distance_unit;
-        disp.displaySpeedLimit = 0;     // speed limit — unused here
-        disp.displaySpeedUnit  = 0;     // speed units — unused here
+        disp.displaySpeedLimit = cur.speed_limit;
+        disp.displaySpeedUnit  = cur.speed_limit == 0 ? 0
+                                 : cur.speed_unit == AA_SPEED_UNIT_MPH ? kHudUnitMph
+                                                                       : kHudUnitKmh;
         disp.text_ID3          = sync_bit;
         // Lanes are NOT part of this uqyqyy frame — they go on their own OEM
         // method, VBS_NAVI_SetRecommLaneReq ((ay)), sent below in the same sync
@@ -237,10 +255,12 @@ void send_one(const NaviSnapshot &cur,
     }
 
     if (send_disp) {
-        LOGV("hud_send: SetHUDDisplayMsgReq icon=%u dist=%u unit=%u sync=%u",
+        LOGV("hud_send: SetHUDDisplayMsgReq icon=%u dist=%u unit=%u limit=%u/%u sync=%u",
              static_cast<unsigned>(disp.nextManeuverInfo),
              static_cast<unsigned>(disp.distanceValue),
              static_cast<unsigned>(disp.distanceUnit),
+             static_cast<unsigned>(disp.displaySpeedLimit),
+             static_cast<unsigned>(disp.displaySpeedUnit),
              static_cast<unsigned>(disp.text_ID3));
         int rc = VBS_NAVI_SetHUDDisplayMsgReq(g_conn, &disp, nullptr, nullptr, nullptr);
         if (rc != 0) {
@@ -450,9 +470,25 @@ void *sender_main(void *)
 }
 
 // Seqlock write helpers used by vbs_tx_* below.
-inline void seqlock_begin() { g_seq.fetch_add(1, std::memory_order_acq_rel); }
+// Writers (the AA callback thread and the nav16 receiver) take g_write_mu,
+// so the seqlock only ever sees one writer at a time.
+inline void seqlock_begin() { g_write_mu.lock();
+                              g_seq.fetch_add(1, std::memory_order_acq_rel); }
+// The empty g_cv_mu section orders the wake-up after the sender's predicate
+// check, so a write never lands between that check and its wait.
 inline void seqlock_end()   { g_seq.fetch_add(1, std::memory_order_acq_rel);
+                              g_write_mu.unlock();
+                              { std::lock_guard<std::mutex> lk(g_cv_mu); }
                               g_cv.notify_one(); }
+
+// A new session starts from an empty snapshot, as after boot: nothing from
+// the previous one is re-sent. Called before the sender thread exists.
+void snapshot_reset()
+{
+    std::lock_guard<std::mutex> lk(g_write_mu);
+    g_snapshot = NaviSnapshot();
+    g_seq.store(0, std::memory_order_release);
+}
 
 // Diagnostic: nav events arriving while the sender pipeline is not
 // live (g_active==false) are silently dropped by the vbs_tx_*
@@ -493,6 +529,7 @@ void vbs_tx_start(void)
     // just exits and nav events are ignored for this session.
     g_stop.store(false, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
+    snapshot_reset();
 
     if (preload_thread_create(&g_sender_thread, sender_main, nullptr) != 0) {
         LOGC("vbs_tx_start: failed to spawn sender thread");
@@ -539,8 +576,14 @@ void vbs_tx_status(uint32_t status)
     // Treat STOP (or any non-START) as "clear the HUD": zero the
     // snapshot so the sender's diff produces a blank frame.
     if (status != 1u) {
+        // The speed limit is not route state; keep it.
         seqlock_begin();
+        uint8_t limit = g_snapshot.speed_limit, unit = g_snapshot.speed_unit;
+        uint8_t set = g_snapshot.speed_set;
         std::memset(&g_snapshot, 0, sizeof(g_snapshot));
+        g_snapshot.speed_limit = limit;
+        g_snapshot.speed_unit  = unit;
+        g_snapshot.speed_set   = set;
         seqlock_end();
     } else {
         // Just wake the sender so it re-evaluates promptly on
@@ -576,6 +619,17 @@ void vbs_tx_distance(int32_t dist_dec, uint8_t dist_unit)
     seqlock_begin();
     g_snapshot.distance_dec  = dist_dec;
     g_snapshot.distance_unit = dist_unit;
+    seqlock_end();
+}
+
+// The limit is state, not an event: it is stored even before the sender is
+// active, which then sends it.
+void vbs_tx_speed_limit(uint8_t limit, uint8_t unit)
+{
+    seqlock_begin();
+    g_snapshot.speed_limit = limit;
+    g_snapshot.speed_unit  = unit;
+    g_snapshot.speed_set   = 1;
     seqlock_end();
 }
 
