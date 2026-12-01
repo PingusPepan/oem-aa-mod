@@ -1,0 +1,17 @@
+<!-- ============================================================================
+     aa_splimit — Android Auto speed-limit reader (oem-aa-mod).
+
+     Paste it inside <services>...</services> of the service manifest the unit
+     boots: /jci/sm/sm.conf, or /jci/sm/sm_WCP.conf on units that boot that one
+     (check: ps w | grep 'jci/sm/sm -f').
+
+     With aa_speed_limit=false in libpatch.conf it exits at once and stays down
+     (exit_allowed / started_after_exit_allowed). Depends on jciAAPA, where the
+     receiving shim runs. reset_board="no": an add-on must never reset the unit.
+     No arguments: it logs to the running log; a release build writes no files.
+     ============================================================================ -->
+        <service type="process" name="aa_splimit" path="/data_persist/oem-aa-mod/aa_splimit"
+                 autorun="yes" reset_board="no" retry_count="2"
+                 exit_allowed="yes" started_after_exit_allowed="no">
+            <dependency type="service" value="jciAAPA"/>
+        </service>

@@ -47,4 +47,23 @@ int VBS_NAVI_GetHUDStatus(void *conn, void *cb, void *user);
 int VBS_NAVI_SetRecommLaneReq(void *conn, const uint8_t *const *lanes,
                               const uint32_t *count, void *cb, void *user);
 
+// --- TSR navigation context ----------------------------------
+// Map context for the traffic-sign camera, marshalled as (y b b y):
+// country index, nav data available, built-up area, functional road
+// class (31 = unknown). The last value sent stays in effect.
+struct VbsNaviTsrSignal {
+    uint8_t  countrycode;        // +0  index into the OEM country table
+    uint8_t  pad0[3];
+    uint32_t navdataavailable;   // +4
+    uint32_t builduparea;        // +8
+    uint8_t  functionalroadclass;// +12
+    uint8_t  pad1[3];
+};
+static_assert(sizeof(VbsNaviTsrSignal) == 16, "s_TSR_HUDSignal is 16 bytes");
+
+// (conn, &struct, &size, completion_cb, user) -> int (0 = queued OK). The
+// size is passed by pointer, as the OEM caller does.
+int VBS_NAVI_SetTSRNavigationSignal(void *conn, VbsNaviTsrSignal *sig,
+                                    uint32_t *size, void *cb, void *user);
+
 #endif  // LIBPATCH_BLMJCIAAPA_LIBJCIVBSNAVICLIENT_H

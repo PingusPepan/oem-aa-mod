@@ -1,0 +1,4 @@
+# Binary data read byte for byte by the speed-limit reader and the shim:
+# never convert line endings (a CRLF checkout would shift every pixel).
+*.pgm binary
+*.bin binary

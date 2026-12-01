@@ -29,19 +29,15 @@
 // the single writer of the HUD frame so our updates no longer race
 // the OEM nav engine's.
 //
-// The speedLimit argument is set to a reserved sentinel
-// (kAapSpeedSentinel) so an in-process svcjcinavi-side splice hook
-// (a separate, future component) can tell our frames apart from the
-// OEM nav engine's and merge the two streams. A stock, un-hooked
-// svcjcinavi will simply render the sentinel as a speed value, which
-// is exactly the behaviour the round-trip bring-up test relies on.
+// The speedLimit argument carries a tag (0xFF00 | the AA speed limit, or
+// kAapSpeedSentinel = 0xFFFF for none) so the svcjcinavi merge hook
+// (libpatch-svcjcinavi) can tell our frames from the OEM nav engine's and
+// merge the two streams. A svcjcinavi without the hook would show the tag
+// as a speed value.
 //
-// This transport only does anything useful when svcjcinavi is
-// running, which on this platform requires the navigation SD card to
-// be present. With no card, svcjcinavi is absent, the signal goes
-// nowhere, and nothing is shown — so a build that selects this
-// transport is for card-equipped vehicles. The direct transport
-// (vbs_tx) remains the cardless path.
+// svcjcinavi runs, and handles this signal, with or without the navigation
+// SD card. The direct transport (vbs_tx) is for units that do not preload
+// libpatch-svcjcinavi.
 
 #ifndef LIBPATCH_BLMJCIAAPA_HUD_SVCNAVI_TX_H
 #define LIBPATCH_BLMJCIAAPA_HUD_SVCNAVI_TX_H
@@ -77,5 +73,10 @@ void svcnavi_tx_distance(int32_t dist_dec, uint8_t dist_unit);
 // svcjcinavi maps each code to a cluster glyph itself. Forwarded verbatim to
 // lane0..7 of GuidanceChangedForHUD.
 void svcnavi_tx_lanes(const uint8_t *lanes);
+
+// Posted speed limit (limit 0 = none, unit AA_SPEED_UNIT_*). Sent as the
+// tagged speedLimit 0xFF00 | limit, which the svcjcinavi merge puts on the
+// HUD in place of the OEM limit. Kept across guidance STOP.
+void svcnavi_tx_speed_limit(uint8_t limit, uint8_t unit);
   
 #endif // LIBPATCH_BLMJCIAAPA_HUD_SVCNAVI_TX_H
