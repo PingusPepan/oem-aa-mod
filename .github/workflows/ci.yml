@@ -24,8 +24,9 @@ concurrency:
 jobs:
   # Host self-tests — pure g++ builds that run on the runner itself, so
   # this job needs no cross toolchain and reports independently of the
-  # (slower) ARM build job. Only nav16_test qualifies: gsi_test/lane_test
-  # are on-device ARM tools (lane_test also needs a local-only dbus header).
+  # (slower) ARM build job. nav16_test, config_test and ap_spawn_test
+  # qualify: gsi_test/lane_test are on-device ARM tools (lane_test also needs
+  # a local-only dbus header).
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -44,6 +45,12 @@ jobs:
 
       - name: Run config_test
         run: ./test/build/config_test
+
+      - name: Build ap_spawn_test (host g++)
+        run: make -C test ap_spawn_test
+
+      - name: Run ap_spawn_test
+        run: ./test/build/ap_spawn_test
 
   build:
     runs-on: ubuntu-latest
@@ -97,8 +104,8 @@ jobs:
           fi
           "$gpp" --version | head -1
 
-      - name: Build (release + debug)
-        run: make -C mazda -j"$(nproc)" all
+      - name: Build (release + debug shims, wireless tools)
+        run: make -C mazda -j"$(nproc)" all tools
 
       - name: Package release + debug archives
         run: |
@@ -116,12 +123,13 @@ jobs:
             stage="staging/${name}"
             mkdir -p "$stage"
             cp mazda/build/"$cfg"/libpatch-*.so "$stage/"
+            cp mazda/build/tools/aaw_handler mazda/build/tools/aaw_listend "$stage/"
             cp -r resources "$stage/"
             # Catch a build that "succeeds" but links for the wrong target.
-            for so in "$stage"/libpatch-*.so; do
+            for so in "$stage"/libpatch-*.so "$stage"/aaw_*; do
               file "$so"
               file "$so" | grep -q 'ELF 32-bit.*ARM' || {
-                echo "::error::$so is not an ARM shared object"; exit 1; }
+                echo "::error::$so is not an ARM binary"; exit 1; }
             done
             # Wrapper dir inside the archive avoids a zip-bomb on extract.
             ( cd staging && zip -r "../dist/${name}.zip" "$name" )
