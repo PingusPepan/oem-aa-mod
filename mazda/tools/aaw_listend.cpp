@@ -15,9 +15,9 @@
 //
 // - Non-empty terminalPath: run `aaw_handler <pty> <conf> <btDeviceId>` for the
 //   handshake (one at a time).
-// - Empty terminalPath: the channel is gone. Emit
-//   com.jci.aaw.WirelessAaDisconnected so jciAAPA ends the session, and stop
-//   the handler.
+// - Empty terminalPath: the channel is gone; stop the handler. Once the phone
+//   itself is gone too, emit com.jci.aaw.WirelessAaDisconnected so jciAAPA ends
+//   the session (see "Bluetooth channel down").
 // - The handler reports that the phone could not find the AP, or the dongle
 //   re-enumerates (USB power cut in standby): re-probe the dongle with
 //   reset-aa-dongle.sh (see "AP recovery").
@@ -34,6 +34,7 @@
 //                    if missing or not executable, recovery is disabled
 //   AAW_RESET_AFTER  verdicts in a row before a reset (default 1)
 //   AAW_IFACE        AP interface (default: aa_iface from libpatch.conf)
+//   (the AA TCP port is aa_tcp_port from libpatch.conf, default 5277)
 //   AAW_HMI_BUS / AAW_BUS_ADDRESS   D-Bus addresses (HMI / service bus)
 
 #include "aaw.h"
@@ -50,6 +51,7 @@
 #include <cstring>
 #include <ctime>
 #include <signal.h>
+#include <strings.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <stdint.h>
@@ -71,6 +73,7 @@ const char *g_conf    = kDefaultConf;
 const char *g_reset   = kDefaultReset;
 uint32_t    g_aaw_id  = 15;
 const char *g_iface   = "wlan1";
+unsigned    g_aa_port = 5277;
 
 // ---- AP recovery ---------------------------------------------------------
 // A dongle can come up with a silent radio that the head unit cannot detect:
@@ -209,11 +212,24 @@ void log_ts(const char *fmt, ...)
     fflush(stdout);
 }
 
-// AP interface: AAW_IFACE, else aa_iface from libpatch.conf (last one wins, as
-// in the shim), else wlan1.
-void resolve_iface(void)
+// Does the line at p hold `key`, matched whole and case-insensitively as the
+// shim does? Returns the text after '=', or null.
+char *conf_key(char *p, const char *key)
 {
-    if (const char *e = getenv("AAW_IFACE")) { if (*e) { g_iface = e; return; } }
+    size_t n = strlen(key);
+    if (strncasecmp(p, key, n) != 0) return nullptr;
+    p += n;
+    while (*p == ' ' || *p == '\t') ++p;
+    return *p == '=' ? p + 1 : nullptr;
+}
+
+// From libpatch.conf (last one wins, as in the shim):
+// - AP interface: AAW_IFACE, else aa_iface, else wlan1.
+// - AA TCP port: aa_tcp_port, else 5277.
+void resolve_conf(void)
+{
+    const char *env_iface = getenv("AAW_IFACE");
+    if (env_iface && *env_iface) g_iface = env_iface;
     FILE *f = fopen(g_conf, "r");
     if (!f) return;
     static char found[32];
@@ -221,11 +237,18 @@ void resolve_iface(void)
     while (fgets(line, sizeof line, f)) {
         char *p = line;
         while (*p == ' ' || *p == '\t') ++p;
-        if (strncmp(p, "aa_iface", 8) != 0) continue;
-        p = strchr(p, '=');
-        if (!p) continue;
-        ++p;
+        char *v_iface = conf_key(p, "aa_iface");
+        char *v_port  = conf_key(p, "aa_tcp_port");
+        bool is_port  = v_port != nullptr;
+        if (!v_iface && !v_port) continue;
+        p = v_iface ? v_iface : v_port;
         while (*p == ' ' || *p == '\t') ++p;
+        if (is_port) {
+            unsigned long v = strtoul(p, nullptr, 10);
+            if (v > 0 && v < 65536) g_aa_port = (unsigned)v;
+            continue;
+        }
+        if (env_iface && *env_iface) continue;
         int i = 0;
         while (*p && *p != ' ' && *p != '\t' && *p != '#' && *p != '\r' && *p != '\n'
                && i < (int)sizeof(found) - 1)
@@ -470,6 +493,142 @@ void emit_wireless_disconnected(void)
     log_ts("emitted com.jci.aaw.WirelessAaDisconnected");
 }
 
+// ---- Bluetooth channel down ------------------------------------------------
+// The AAW channel only carries the setup handshake; the session itself runs
+// over Wi-Fi and TCP. The channel can drop while the phone is still on the AP
+// and its AA connection is healthy; on the built-in radio, where Bluetooth and
+// Wi-Fi share one chip, it drops mid-session and comes back about a second
+// later with the phone still associated. Ending the session on every drop
+// restarts Android Auto each time.
+//
+// So the drop only ends the session once the phone is gone too:
+// - a phone is in wired AA mode: the cable went in, a wireless->wired handoff
+//   has begun and needs the disconnect now (see aaw_session.cpp), or
+// - no ESTABLISHED connection on the AA port: the session is over (the phone
+//   said goodbye or closed the socket), or
+// - no data from the phone on the AP for kPhoneSilentSec. A live session
+//   keeps the phone sending all the time (video and its ACKs, pings), so a
+//   silent AP means the phone has left. If the AP is already silent when the
+//   channel drops, the disconnect goes out at once.
+// While the phone keeps sending, the session is kept with no time limit. When
+// the channel comes back the same checks run once more before the hold ends.
+// Without the disconnect a phone that vanished would hold aap_service on a dead
+// socket for ~40 s.
+//
+// rx_packets of the AP interface counts the phone's data frames; it is the only
+// station on this AP. Times are seconds since boot: the wall clock starts at
+// 1970 on every boot and jumps when it is set.
+const long kPhoneSilentSec = 5;
+
+bool usb_aoa_present(void);
+
+long uptime_s(void)
+{
+    struct timespec ts;
+    return clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ? (long)ts.tv_sec : 0;
+}
+
+long long g_rx_last       = -1;   // AP rx_packets at the last change; -1 = unreadable
+long      g_rx_changed_at = 0;    // uptime when it last changed
+bool      g_bt_hold       = false;
+long      g_bt_hold_since = 0;    // uptime when the hold began
+
+long long ap_rx_packets(void)
+{
+    char path[96];
+    snprintf(path, sizeof path, "/sys/class/net/%s/statistics/rx_packets", g_iface);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    char b[32];
+    int n = (int)read(fd, b, sizeof b - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    b[n] = '\0';
+    return strtoll(b, nullptr, 10);
+}
+
+// Called on every main-loop pass.
+void track_ap_rx(void)
+{
+    long long rx = ap_rx_packets();
+    if (rx != g_rx_last) {
+        g_rx_last = rx;
+        g_rx_changed_at = uptime_s();
+    }
+}
+
+// Why the phone counts as gone, or null while it is still there.
+const char *phone_gone_reason(void)
+{
+    track_ap_rx();
+    if (usb_aoa_present())               return "a phone is in wired AA mode";
+    if (!aa_tcp::established(g_aa_port)) return "no AA connection";
+    if (g_rx_last < 0)                   return "the AP interface is gone";
+    if (uptime_s() - g_rx_changed_at >= kPhoneSilentSec) {
+        static char silent[48];
+        snprintf(silent, sizeof silent, "no data from the phone for %lds", kPhoneSilentSec);
+        return silent;
+    }
+    return nullptr;
+}
+
+void end_bt_hold(void)
+{
+    g_bt_hold = false;
+    g_bt_hold_since = 0;
+}
+
+void on_channel_down(void)
+{
+    // Decide and emit first: on a cable-in the handoff has ~1.4 s left before
+    // the OEM's Device-Not-Responding watchdog fires (see aaw_session.cpp), and
+    // stopping the handler can take up to a second.
+    if (const char *why = phone_gone_reason()) {
+        end_bt_hold();
+        emit_wireless_disconnected();
+        log_ts("Bluetooth channel down and %s; ended the session", why);
+    } else {
+        if (!g_bt_hold) {
+            g_bt_hold = true;
+            g_bt_hold_since = uptime_s();
+        }
+        log_ts("Bluetooth channel down but the phone is still on the AP with a live AA "
+               "connection; keeping the session");
+    }
+    stop_handler();
+}
+
+// Called on every main-loop pass while the channel is down.
+void watch_bt_hold(void)
+{
+    if (!g_bt_hold) return;
+    const char *why = phone_gone_reason();
+    if (!why) return;
+    log_ts("phone gone (%s) %lds after the Bluetooth channel dropped; ending the session",
+           why, uptime_s() - g_bt_hold_since);
+    end_bt_hold();
+    emit_wireless_disconnected();
+}
+
+// The channel is back. The checks run once more, so a cable that went in or an
+// AA connection that closed since the last pass ends the session before the
+// new handshake. A phone that dropped off Wi-Fi for less than kPhoneSilentSec
+// with its socket still open is not caught here; aap_service drops that dead
+// socket on its own after ~40 s.
+void on_channel_back_during_hold(void)
+{
+    if (const char *why = phone_gone_reason()) {
+        log_ts("Bluetooth channel back after %lds but %s; ending the session",
+               uptime_s() - g_bt_hold_since, why);
+        end_bt_hold();
+        emit_wireless_disconnected();
+        return;
+    }
+    log_ts("Bluetooth channel back %lds after it dropped; the session was kept",
+           uptime_s() - g_bt_hold_since);
+    end_bt_hold();
+}
+
 // Is a phone in Android Open Accessory mode (wired Android Auto)? Any brand
 // re-enumerates as 18d1:2d00..2d05 in that mode; a phone that is only charging
 // keeps its own ids. Unreadable /sys counts as "no".
@@ -606,14 +765,14 @@ void handle_signal(DBusMessage *msg)
             static bool noted = false;    // a phone reached the head unit at all
             if (!noted) { noted = true; boot_note("bt-aaw-channel-up pty=%s", pty); }
         }
+        if (g_bt_hold) on_channel_back_during_hold();
         g_channel_up = true;
         snprintf(g_last_pty, sizeof g_last_pty, "%s", pty);
         g_last_bt_dev = btDev;
         start_handler(pty);
     } else {
         g_channel_up = false;
-        emit_wireless_disconnected();
-        stop_handler();
+        on_channel_down();
     }
 }
 
@@ -659,7 +818,7 @@ int main(int argc, char **argv)
     if (const char *h = getenv("AAW_HANDLER"))    g_handler = h;
     if (const char *i = getenv("AAW_SERVICE_ID")) g_aaw_id  = (uint32_t)strtoul(i, nullptr, 10);
     if (const char *r = getenv("AAW_RESET"))       g_reset   = r;
-    resolve_iface();
+    resolve_conf();
     if (const char *n = getenv("AAW_RESET_AFTER")) {
         int v = (int)strtol(n, nullptr, 10);
         if (v > 0) g_reset_after = v;
@@ -685,8 +844,8 @@ int main(int argc, char **argv)
     signal(SIGCHLD, SIG_DFL);   // children are reaped with WNOHANG
     signal(SIGPIPE, SIG_IGN);
 
-    log_ts("starting (conf=%s, handler=%s, serviceId=%u, iface=%s, reset after %d)",
-           g_conf, g_handler, g_aaw_id, g_iface, g_reset_after);
+    log_ts("starting (conf=%s, handler=%s, serviceId=%u, iface=%s, aa port %u, reset after %d)",
+           g_conf, g_handler, g_aaw_id, g_iface, g_aa_port, g_reset_after);
     log_ts("recovery script: %s (%s)", g_reset,
            access(g_reset, X_OK) == 0 ? "present" : "missing, recovery disabled");
     g_ap_ifindex = iface_ifindex();
@@ -718,6 +877,8 @@ int main(int argc, char **argv)
         }
         reap();
         reap_reset();
+        track_ap_rx();
+        watch_bt_hold();
         maybe_recover_ap();
         watch_dongle();
         if (!any) sleep(2);     // no bus yet

@@ -178,11 +178,11 @@ TOOLS_CXXFLAGS := -std=c++11 \
                   -I$(SYSROOT)/usr/include/dbus-1.0 \
                   -I$(SYSROOT)/usr/lib/dbus-1.0/include \
                   $(EXTRA_CXXFLAGS)
-TOOLS_LDFLAGS  := --sysroot=$(SYSROOT) -Wl,-s -ldbus-1
+TOOLS_LDFLAGS  := --sysroot=$(SYSROOT) -Wl,-s -ldbus-1 -lrt
 
 tools: $(TOOL_BINS)
 
-$(TOOLS_DIR)/%: tools/%.cpp tools/aaw.h
+$(TOOLS_DIR)/%: tools/%.cpp tools/aaw.h patches/common/aa_tcp.h
 	@mkdir -p $(@D)
 	$(CXX) $(TOOLS_CXXFLAGS) $< $(TOOLS_LDFLAGS) -o $@
 
