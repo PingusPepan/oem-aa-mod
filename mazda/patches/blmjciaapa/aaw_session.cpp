@@ -357,6 +357,25 @@ void *bt_ready_watch(void *arg)
 void snapshot_wired_dm_handle(const char *when);
 void reset_handoff_state(const char *why);
 
+// ---- connect during a live session ---------------------------------------
+//
+// aaw_listend keeps the session when the AAW Bluetooth channel drops while the
+// phone is still on the AP with a live AA connection. When the channel comes
+// back, aaw_handler runs the handshake again and the phone can report success
+// again, although its AA connection is the one already running. Replaying the
+// device-connect then would restart a healthy session.
+//
+// So a connect that arrives while the wireless session is CONNECTED or
+// ACTIVATED is not replayed. If the phone did move to a new connection, the old
+// session ends when the phone closes its socket, and the next Bluetooth
+// channel drop takes the normal disconnect and reconnect path.
+bool acm_session_live()
+{
+    void *cm = AapConnectionManager_instance();
+    const int st = cm ? AapConnectionManager_session_state(cm) : -1;
+    return st == kAcmStateConnected || st == kAcmStateActivated;
+}
+
 // ---- wireless connect / disconnect ---------------------------------------
 
 void replay_device_connect(const char *serial, uint32_t bt_dev)
@@ -369,6 +388,13 @@ void replay_device_connect(const char *serial, uint32_t bt_dev)
     long now = (long)time(nullptr);
     if (g_last_connect != 0 && now - g_last_connect < kDebounceSec) {
         LOGD("wireless connect within %lds of the last one; ignored", now - g_last_connect);
+        return;
+    }
+    if (g_wireless_active && acm_session_live()) {
+        // The Bluetooth channel came back during a kept session. See
+        // "connect during a live session".
+        LOGD("wireless connect during a live session (serial=\"%s\"); ignored, the "
+             "session keeps running", serial ? serial : "");
         return;
     }
     g_last_connect = now;
