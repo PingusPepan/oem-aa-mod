@@ -96,6 +96,11 @@ const int    kHoldMs        = 15000;   // sign shown but unreadable this long cl
 const int    kRepeatMs      = AA_SPLIMIT_REPEAT_S * 1000;   // the limit is re-sent this often
 const int    kStatsMs       = 300000;  // CPU statistics this often (debug log)
 const int    kGateInset     = 4;       // app-bar strip sampled this far from the edge
+const int    kAa2026Inset   = 10;      // ... the aa2026 floating app bar, this far
+const int    kAa2026CornerPx = 1;      // aa2026: masked screen corner sampled this far in
+const int    kAa2026DarkMax = 50;      // aa2026 app bar / corner luma: dark at or below
+const int    kAa2026LightMin = 215;    // ... light at or above, with neutral chroma:
+const int    kAa2026Chroma  = 10;      // |U - 128| and |V - 128| at most
 const int    kHarvestMax    = 100;     // --harvest: signs saved at most
 const int    kHarvestGapMs  = 10000;   // ... unreadable ones at most this often
 const int    kSnapEveryMs   = 30000;   // --snap: a frame this often
@@ -317,13 +322,28 @@ uint32_t src_rect(const Source *s, int *x0, int y0, int *w, int h, uint8_t *raw,
 // round red-ring sign, [us] the black-framed rectangle); every section becomes
 // a Sign, tried in file order. Templates: <flavour>/<section>/ if that holds
 // any, else the flavour's own <flavour>/ (same font for all its signs).
+//
+// Android Auto screen designs: where the app draws its sign can differ between
+// them. A [section] holds the sign on the classic design; [section:<design>]
+// (after it) holds only what differs on that design, everything else and the
+// templates are its [section]'s. On each design the reader looks only for the
+// signs of that design: its own sections, and the plain ones that have none
+// for it.
 
 enum Style { STYLE_EU_RING = 1, STYLE_US_RECT = 2 };
+
+// classic: the app bar on a dark strip along a screen edge. aa2026: the 2026
+// redesign, the map to the screen edges and the app bar floating over it.
+enum Design { DESIGN_CLASSIC = 0, DESIGN_AA2026 = 1, DESIGN_N };
+const char *const kDesignName[DESIGN_N] = {"classic", "aa2026"};
 
 struct Tpl { int digit; float vec[kDW * kDH]; };
 
 struct Sign {
-    char  name[48]   = {0};        // "<flavour>/<section>"
+    char  name[48]   = {0};        // "<flavour>/<section>[:<design>]"
+    int   design     = DESIGN_CLASSIC;   // the AA design this sign is for
+    unsigned designs = 0;          // a plain section: designs with their own section
+    bool  owns_tpl   = false;      // a design section shares its section's templates
     int   style      = STYLE_EU_RING;
     int   box_w      = 34, box_h = 37;   // outer ring / frame bbox, px
     int   digit_h    = 16;
@@ -431,14 +451,17 @@ bool finish_sign(Sign *s, const char *data, const char *flavour, const char *sec
              s->digit_h, s->digit_pitch, s->value_min, s->value_max);
         return false;
     }
-    s->tpl = static_cast<Tpl *>(calloc(kMaxTpl, sizeof(Tpl)));
-    if (!s->tpl) return false;
-    char dir[512];
-    snprintf(dir, sizeof dir, "%s/%s/%s", data, flavour, section);
-    load_templates(s, dir);
-    if (!s->ntpl) {
-        snprintf(dir, sizeof dir, "%s/%s", data, flavour);
+    if (s->design == DESIGN_CLASSIC) {   // a design section has its section's
+        s->tpl = static_cast<Tpl *>(calloc(kMaxTpl, sizeof(Tpl)));
+        if (!s->tpl) return false;
+        s->owns_tpl = true;
+        char dir[512];
+        snprintf(dir, sizeof dir, "%s/%s/%s", data, flavour, section);
         load_templates(s, dir);
+        if (!s->ntpl) {
+            snprintf(dir, sizeof dir, "%s/%s", data, flavour);
+            load_templates(s, dir);
+        }
     }
     char have[16] = {0}, seeds[16] = {0};
     int k = 0, ks = 0;
@@ -479,6 +502,34 @@ int load_flavour(const char *data, const char *flavour, Sign *out, int room) {
             if (!end) { bad = true; break; }
             *end = 0;
             snprintf(section, sizeof section, "%s", p + 1);
+            char *colon = strchr(section, ':');
+            if (colon) {
+                // [section:<design>]: its [section] with this design's changes.
+                *colon = 0;
+                int d = 0;
+                while (d < DESIGN_N && strcmp(colon + 1, kDesignName[d]) != 0) d++;
+                char base[64];
+                snprintf(base, sizeof base, "%s/%s", flavour, section);
+                Sign *b = nullptr;
+                for (int i = 0; i < n && !b; i++)
+                    if (out[i].design == DESIGN_CLASSIC && !strcmp(out[i].name, base)) b = &out[i];
+                if (d == DESIGN_CLASSIC || d == DESIGN_N || !b || (b->designs & (1u << d))) {
+                    LOGE("flavour %s: [%s:%s]: %s", flavour, section, colon + 1,
+                         d == DESIGN_CLASSIC || d == DESIGN_N ? "no such AA screen design"
+                         : !b ? "no [section] before it" : "given twice");
+                    bad = true;
+                    break;
+                }
+                s = &out[n++];
+                *s = *b;
+                s->design = d;
+                s->designs = 0;
+                s->owns_tpl = false;
+                b->designs |= 1u << d;
+                const size_t nl = strlen(s->name);   // "<flavour>/<section>", from *b
+                snprintf(s->name + nl, sizeof s->name - nl, ":%s", kDesignName[d]);
+                continue;
+            }
             s = &out[n++];
             snprintf(s->name, sizeof s->name, "%s/%s", flavour, section);
             continue;
@@ -536,7 +587,7 @@ int load_flavour(const char *data, const char *flavour, Sign *out, int room) {
     if (!bad && s && !finish_sign(s, data, flavour, section)) bad = true;
     if (bad) {
         for (int i = 0; i < n; i++) {
-            free(out[i].tpl);
+            if (out[i].owns_tpl) free(out[i].tpl);
             out[i] = Sign();
         }
         return -2;
@@ -1161,8 +1212,9 @@ int band_search(const Source *src, const Sign *fl, int cand[][2]) {
 }
 
 // AA draws its app bar on a near-black strip along one screen edge: left or
-// right (rail) or bottom. Anything else on the overlay (backup camera) has
-// no such strip. Samples the middle half of each strip, `inset` px in.
+// right (rail) or bottom: the classic design (aa2026: see aa2026_present).
+// Anything else on the overlay (backup camera) has no such strip. Samples the
+// middle half of each strip, `inset` px in.
 bool aa_chrome_present(const Source *s, int inset) {
     const int xs[2] = {inset, s->w - 1 - inset};
     for (int k = 0; k < 2; k++) {
@@ -1175,6 +1227,78 @@ bool aa_chrome_present(const Source *s, int inset) {
     for (int x = s->w / 4; x < s->w * 3 / 4 && dark; x += s->w / 16)
         dark = src_y(s, x, s->h - 1 - inset) <= 50;
     return dark;
+}
+
+// Chroma of one pixel (the U, V shared by its UYVY pair), for the gate.
+inline void src_uv(const Source *s, int x, int y, int *u, int *v) {
+    const uint8_t *p = src_row(s, y) + (x & ~1) * 2;
+    *u = p[0];
+    *v = p[2];
+}
+
+// One sample of the aa2026 floating app bar: near-black (dark theme) or
+// neutral near-white (light theme). 0 = neither, 1 = dark, 2 = light.
+inline int aa2026_bar_class(const Source *s, int x, int y) {
+    const int l = src_y(s, x, y);
+    if (l <= kAa2026DarkMax) return 1;
+    if (l < kAa2026LightMin) return 0;
+    int u, v;
+    src_uv(s, x, y, &u, &v);
+    return u - 128 <= kAa2026Chroma && 128 - u <= kAa2026Chroma && v - 128 <= kAa2026Chroma &&
+           128 - v <= kAa2026Chroma ? 2 : 0;
+}
+
+// The floating app bar along one strip, sampled like the classic strip
+// (middle half, 8 samples): all but at most one dark, or all but at most one
+// light (the selected-app marker can sit next to it). Stops at the second
+// miss of both.
+bool aa2026_bar_strip(const Source *s, bool vertical, int at) {
+    const int from = vertical ? s->h / 4 : s->w / 4, to = vertical ? s->h * 3 / 4 : s->w * 3 / 4;
+    const int step = vertical ? s->h / 16 : s->w / 16;
+    int miss_dark = 0, miss_light = 0;
+    for (int p = from; p < to && (miss_dark <= 1 || miss_light <= 1); p += step) {
+        const int c = vertical ? aa2026_bar_class(s, at, p) : aa2026_bar_class(s, p, s->h - 1 - at);
+        miss_dark += c != 1;
+        miss_light += c != 2;
+    }
+    return miss_dark <= 1 || miss_light <= 1;
+}
+
+// The aa2026 design: the map runs to the screen edges, the screen corners are
+// masked black, and the app bar floats a few px in from one edge (left or
+// right, or bottom), white or near-black with the theme. The camera and other
+// overlay content have neither.
+bool aa2026_present(const Source *s, int inset) {
+    const int c = kAa2026CornerPx;
+    if (src_y(s, c, c) > kAa2026DarkMax || src_y(s, s->w - 1 - c, c) > kAa2026DarkMax ||
+        src_y(s, c, s->h - 1 - c) > kAa2026DarkMax || src_y(s, s->w - 1 - c, s->h - 1 - c) > kAa2026DarkMax)
+        return false;
+    return aa2026_bar_strip(s, true, inset) || aa2026_bar_strip(s, true, s->w - 1 - inset) ||
+           aa2026_bar_strip(s, false, inset);
+}
+
+bool design_present(const Source *s, int d) {
+    return d == DESIGN_CLASSIC ? aa_chrome_present(s, kGateInset) : aa2026_present(s, kAa2026Inset);
+}
+
+// The AA screen design on the overlay, -1 if none (not AA). The design seen
+// last is checked first and the others only when it fails, so once found each
+// tick checks just the one on screen.
+int detect_design(const Source *s, int *last) {
+    if (*last >= 0 && design_present(s, *last)) return *last;
+    for (int d = 0; d < DESIGN_N; d++) {
+        if (d == *last || !design_present(s, d)) continue;
+        LOGD("AA screen design: %s", kDesignName[d]);
+        *last = d;
+        return d;
+    }
+    return -1;
+}
+
+// Whether sign s is looked for on AA screen design d: a [section:<design>]
+// on its design only; a plain [section] on any design it has none for.
+inline bool sign_for_design(const Sign *s, int d) {
+    return s->design == DESIGN_CLASSIC ? !(s->designs & (1u << d)) : s->design == d;
 }
 
 // ---- output helpers -------------------------------------------------------
@@ -1538,6 +1662,7 @@ int main(int argc, char **argv) {
     int held_ndig = 0;
     int committed = -1, cand = -1, cand_n = 0;
     int sticky = 0;                                      // sign read last
+    int last_design = -1;                                // AA screen design seen last
     int sent_value = -2;
     bool send_ok = true;
     int interval = kIntervalMs;
@@ -1555,9 +1680,11 @@ int main(int argc, char **argv) {
         // Only look at the overlay while it is shown with AA on it.
         const bool visible = src_visible(&src) && src_tick(&src);
         bool gate = false;
+        int design = -1;
         if (visible) {
             ticks++;
-            gate = aa_chrome_present(&src, kGateInset);
+            design = detect_design(&src, &last_design);
+            gate = design >= 0;
             if (!gate) gate_fail++;
         } else {
             hidden++;
@@ -1571,6 +1698,7 @@ int main(int argc, char **argv) {
                 // a time, so the others rarely need a look.
                 const int f = i == 0 ? sticky : i <= sticky ? i - 1 : i;
                 Sign *F = &fl[f];
+                if (!sign_for_design(F, design)) continue;   // another AA design's
                 Result *R = &res[f];
                 int st = ST_NONE;
                 uint32_t hash = 0;
@@ -1697,7 +1825,7 @@ int main(int argc, char **argv) {
              (!pick && now - last_harvest >= static_cast<uint64_t>(kHarvestGapMs)))) {
             char p[512], tag[48];
             snprintf(tag, sizeof tag, "%s", hf->name);
-            for (char *c = tag; *c; c++) if (*c == '/') *c = '-';
+            for (char *c = tag; *c; c++) if (*c == '/' || *c == ':') *c = '-';
             snprintf(p, sizeof p, "%s/%04d_%s_%s.ppm", harvest, harvested, tag, pick ? "read" : "unk");
             write_ppm(p, hv->rgb, hv->ww, hv->wh);
             for (int k = 0; k < hv->ndig; k++) {
