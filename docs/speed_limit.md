@@ -48,6 +48,8 @@ libpatch-blmjciaapa
   shown it searches every 1.5 s, slowing to every 6 s. The same sign, visible but momentarily
   unreadable, keeps the value; an unreadable sign with different digits clears it at once, and it
   clears ~4 s after the sign is gone. If its own CPU share ever exceeds 1 %, it polls less often.
+  It recognises AA by its app bar, which tells the screen design apart (see Android Auto screen
+  designs); the design seen last is checked first, so each tick checks only the one on screen.
   It does nothing while the overlay is hidden or shows something other than AA (e.g. the backup
   camera). It needs no arguments and logs to the running log (see Logs); a release build writes
   no files.
@@ -78,6 +80,27 @@ templates (`<digit>.pgm`, further examples `<digit>_1.pgm`, `<digit>_2.pgm`, …
 draws. The reader knows two sign outlines, a red ring and a dark-framed rectangle. A flavour whose
 signs use one of them is only a folder: no code and no rebuild (see Adding a flavour). A sign of
 any other shape needs a new style in the reader.
+
+### Android Auto screen designs
+
+Android Auto has changed its screen layout, and the app's sign moves with it:
+
+| design | how the reader recognises it |
+|---|---|
+| `classic` | the app bar on a dark strip along a screen edge (left, right or bottom) |
+| `aa2026` | the 2026 redesign: the map runs to the screen edges, the screen corners are black, and the app bar floats a few px in from an edge, white or near-black with the theme |
+
+A sign's `[section]` describes it on the classic design. A `[section:<design>]` after it holds
+only what differs on that design (any key; `gmaps` needs only `anchors`); every other key, and
+the templates, are the `[section]`'s. On each design the reader looks only for that design's
+signs: its own sections, and the plain ones that have none for it. A flavour without a `:aa2026`
+section still works on the redesign, at its plain anchors, or found by the band search. In
+`gmaps`:
+
+```ini
+[eu:aa2026]
+anchors     = 716,445 716,412 455,412 455,384
+```
 
 | flavour | signs | status |
 |---|---|---|
@@ -337,6 +360,7 @@ band        = 0,200,400,480
 |---|---|---|---|
 | `priority` | before the first section | order under `aa_speed_limit_flavors = auto`; lower is tried first | 100 |
 | `[name]` | | starts a sign design; the name (up to 31 characters) is used in the logs, the harvest file names and the template subfolder. A flavour can have several, e.g. `[eu]` and `[us]` | — |
+| `[name:design]` | after `[name]` | `name` on another AA screen design (`aa2026`): only the keys that differ; see Android Auto screen designs | — |
 | `style` | section | `eu_ring` or `us_rect` (anything else makes the flavour unusable) | `eu_ring` |
 | `size` | section | outer ring / frame `W`x`H`, px; 8 to 114 | `34x37` |
 | `digit_h` | section | digit height, px; at least 4 | 16 |
@@ -411,7 +435,8 @@ Copy the templates into `/tmp/splimit/waze/` as in step 4 and, with the sign on 
   cause is a wrong `digit_h` or `digit_pitch` (step 2).
 * `tick: none`: the outline was not found. Check `size`, the anchors and `band`, then the
   colours.
-* `tick: gate-fail`: the overlay shows something without AA's app bar.
+* `tick: gate-fail`: the overlay shows something without AA's app bar, of either design (see
+  Android Auto screen designs).
 * `tick: hidden`: AA is not on screen.
 
 ### 6. Install
@@ -446,5 +471,8 @@ HUD output empty instead of re-sending the previous session's last maneuver.
 * The US sign is read with the EU sign's digits until real US frames are harvested.
 * 4 reads from a seed until the car shows it.
 * Bottom-bar layouts are found by search only, until there are frames to take anchors from.
+* `aa2026`: recognised and read from full-screen map and split-screen frames with the app bar on
+  the left; the app bar on the right or at the bottom is checked the same way, but not yet
+  against real frames.
 * While the OEM navigation owns the GPS, the position is not updated, so the country (and unit)
   stays at the last fix taken before it started.
