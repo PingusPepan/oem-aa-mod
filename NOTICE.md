@@ -15,6 +15,17 @@ were copied verbatim or adapted from that repository. Derived source
 files carry an `SPDX-License-Identifier: AGPL-3.0-or-later` header
 and a back-reference to the upstream.
 
+## Natural Earth — country borders
+
+* Source:    https://www.naturalearthdata.com/ (admin-0 countries,
+             1:10m, version 5.1.2)
+* License:   public domain
+
+`resources/splimit/countries.bin` (the country lookup behind the
+speed-limit unit and the traffic-sign camera's country) is generated
+from this data by `mazda/tools/mkcountries.py`; how to regenerate it is
+in [docs/speed_limit.md](docs/speed_limit.md). Made with Natural Earth.
+
 ## License compatibility note
 
 AGPL-3.0 is copyleft: any derivative work must also be licensed

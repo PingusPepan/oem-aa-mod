@@ -38,4 +38,9 @@ void hud_pre_aap_destroy_session(void);
 // gate that suppresses the next session's first frame.
 void hud_feed_nav16_reset(void);
 
+// Defined in hud.cpp. Posted speed limit from the aa_splimit tool (rx thread
+// only). limit 0 = none; unit AA_SPEED_UNIT_*, or 0 for the unit of the
+// current country. Ignored unless aa_speed_limit is enabled.
+void hud_feed_speed_limit(uint8_t limit, uint8_t unit);
+
 #endif // LIBPATCH_BLMJCIAAPA_HUD_HUD_H

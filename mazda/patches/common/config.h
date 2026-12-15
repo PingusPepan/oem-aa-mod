@@ -69,6 +69,21 @@
 //                                     touchscreen-while-driving tweak). Mechanism and addresses in
 //                                     patches/svcjcinavi/compass.cpp. Read by svcjcinavi
 //                                     (default false)
+//   aa_speed_limit = true|false       read the posted speed limit off the AA screen
+//                                      (aa_splimit tool) and show it on the HUD in place of the
+//                                      OEM nav limit, which is kept when AA shows none. Also
+//                                      reports the current country to the TSR camera and, while
+//                                      the OEM nav engine is not running, nav data as available.
+//                                      Advisory only. false: the tool exits and
+//                                      nothing changes                         (default false)
+//   aa_speed_limit_flavors = auto|<flavor>[,<flavor>...]
+//                                      which sign readers (folders under splimit/) the tool
+//                                      uses: auto = every installed one, ordered by the priority
+//                                      in its flavor.conf; a list = these, in this order. Read by
+//                                      the tool only                          (default auto)
+//   aa_speed_limit_preferred_flavor = <flavor>
+//                                      tried first whatever the order above, if installed.
+//                                      Read by the tool only                  (default none)
 //   wireless          = true|false    enable wireless Android Auto: give jciAAPA the
 //                                     "new_hw" service arg sm_WCP.conf sets, start
 //                                     wireless sessions in blmjciaapa, and inject the
@@ -132,8 +147,8 @@ constexpr const char *kConfigFile = "libpatch.conf";
 
 // HUD output transport. Both backends are compiled into blmjciaapa; the
 // active one is chosen from `hud_transport`. svcnavi routes through the
-// OEM svcjcinavi service (needs the nav SD card); vbs writes the HUD
-// frame directly to com.jci.vbs.navi (works cardless).
+// OEM svcjcinavi service (needs libpatch-svcjcinavi preloaded there); vbs
+// writes the HUD frame directly to com.jci.vbs.navi. Neither needs the SD card.
 enum HudTransport {
     HUD_TRANSPORT_VBS     = 0,
     HUD_TRANSPORT_SVCNAVI = 1,
@@ -326,6 +341,9 @@ struct Settings {
     bool         bt_pairing_bypass_all_devices = false;
     bool         bt_pairing_show_device_notification = false;
     bool         compass_always_on = false;
+    bool         aa_speed_limit    = false;
+    char         aa_speed_limit_flavors[128] = "auto";   // used by the aa_splimit tool
+    char         aa_speed_limit_preferred_flavor[64] = "";  // ditto
     // Wireless Android Auto.
     bool         wireless          = false;
     char         aa_ssid[64]       = "MazdaAA";
@@ -402,6 +420,13 @@ inline void apply_kv(const char *key, const char *val, void *ud)
             parse_bool(val, s.bt_pairing_show_device_notification);
     } else if (strcasecmp(key, "compass_always_on") == 0) {
         s.compass_always_on = parse_bool(val, s.compass_always_on);
+    } else if (strcasecmp(key, "aa_speed_limit") == 0) {
+        s.aa_speed_limit = parse_bool(val, s.aa_speed_limit);
+    } else if (strcasecmp(key, "aa_speed_limit_flavors") == 0) {
+        snprintf(s.aa_speed_limit_flavors, sizeof(s.aa_speed_limit_flavors), "%s", val);
+    } else if (strcasecmp(key, "aa_speed_limit_preferred_flavor") == 0) {
+        snprintf(s.aa_speed_limit_preferred_flavor, sizeof(s.aa_speed_limit_preferred_flavor),
+                 "%s", val);
     } else if (strcasecmp(key, "wireless") == 0) {
         s.wireless = parse_bool(val, s.wireless);
     } else if (strcasecmp(key, "aa_ssid") == 0) {
@@ -442,6 +467,7 @@ inline void log_effective(const char *prefix)
             "unmute_starts_playback=%s "
             "block_headunit_media_play=%s bt_pairing_bypass_all_devices=%s "
             "bt_pairing_show_device_notification=%s compass_always_on=%s "
+            "aa_speed_limit=%s aa_speed_limit_flavors=%s aa_speed_limit_preferred_flavor=%s "
             "wireless=%s aa_ssid=\"%s\" aa_psk(len=%u) aa_channel=%u aa_security=%u "
             "aa_iface=%s aa_bssid=%s aa_hidden=%s aa_tcp_ip=%s aa_tcp_port=%u aa_ap_ip=%s",
          prefix,
@@ -460,6 +486,8 @@ inline void log_effective(const char *prefix)
          s.bt_pairing_bypass_all_devices ? "true" : "false",
          s.bt_pairing_show_device_notification ? "true" : "false",
          s.compass_always_on ? "true" : "false",
+         s.aa_speed_limit ? "true" : "false", s.aa_speed_limit_flavors,
+         s.aa_speed_limit_preferred_flavor[0] ? s.aa_speed_limit_preferred_flavor : "(none)",
          s.wireless ? "true" : "false",
          s.aa_ssid, (unsigned)strlen(s.aa_psk), s.aa_channel, s.aa_security,
          s.aa_iface, s.aa_bssid[0] ? s.aa_bssid : "(live iface MAC)",
@@ -514,6 +542,7 @@ inline bool         block_headunit_media_play() { return settings().block_headun
 inline bool         bt_pairing_bypass_all_devices() { return settings().bt_pairing_bypass_all_devices; }
 inline bool         bt_pairing_show_device_notification() { return settings().bt_pairing_show_device_notification; }
 inline bool         compass_always_on() { return settings().compass_always_on; }
+inline bool         aa_speed_limit_enabled() { return settings().aa_speed_limit; }
 inline bool         wireless_enabled()  { return settings().wireless; }
 inline const char  *aa_ssid()     { return settings().aa_ssid; }
 inline const char  *aa_psk()      { return settings().aa_psk; }

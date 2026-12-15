@@ -24,6 +24,7 @@
 
 #include "log.h"
 #include "common/config.h"
+#include "tsr/tsr_nav.h"
 #include "common/preload_guard.h"
 #include "aaw_session.h"
 
@@ -70,6 +71,9 @@ void on_load()
         LOGE("config: load threw — keeping defaults (must never escape "
              "the library constructor)");
     }
+
+    // Current country and TSR nav-ready (no-op unless aa_speed_limit = true).
+    tsr_nav_start();
 
     LOGD("self-gate deferred to first aap_create_session call pid=%d",
          (int)getpid());

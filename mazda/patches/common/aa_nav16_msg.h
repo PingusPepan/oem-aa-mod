@@ -51,7 +51,43 @@ enum {
     // The contiguous range hook_routeMessage swallows and relays raw.
     AA_NAV16_MSG_SWALLOW_FIRST  = AA_NAV16_MSG_CLUSTER_START,
     AA_NAV16_MSG_SWALLOW_LAST   = AA_NAV16_MSG_POSITION,
+
+    // Posted speed limit from the aa_splimit tool, followed by
+    // AaSpeedLimitPayload. Outside the GAL range, so never a relayed frame.
+    AA_NAV16_MSG_SPEED_LIMIT    = 0xFE01,
 };
+
+// Units carried in AaSpeedLimitPayload.unit.
+enum {
+    AA_SPEED_UNIT_KMH = 1,
+    AA_SPEED_UNIT_MPH = 2,
+};
+
+// AA_NAV16_MSG_SPEED_LIMIT payload. limit 0 = none, else 5..250. unit 0 =
+// the unit of the current country. Anything else is dropped by the receiver.
+struct AaSpeedLimitPayload {
+    uint8_t limit;
+    uint8_t unit;        // 0 or AA_SPEED_UNIT_*
+};
+static_assert(sizeof(AaSpeedLimitPayload) == 2, "AaSpeedLimitPayload is an on-wire layout");
+
+// Speed-limit timing, shared by aa_splimit, blmjciaapa and svcjcinavi:
+//   aa_splimit re-sends the current limit every AA_SPLIMIT_REPEAT_S;
+//   blmjciaapa drops a limit not repeated for AA_SPLIMIT_STALE_S (the reader
+//   has stopped), and re-sends a held limit to the HUD every
+//   AA_SPLIMIT_REFRESH_S;
+//   the svcjcinavi merge treats a limit as current for AA_SPLIMIT_TTL_S after
+//   its last refresh.
+enum {
+    AA_SPLIMIT_REPEAT_S  = 20,
+    AA_SPLIMIT_STALE_S   = 60,
+    AA_SPLIMIT_REFRESH_S = 60,
+    AA_SPLIMIT_TTL_S     = 180,
+};
+static_assert(AA_SPLIMIT_STALE_S >= 3 * AA_SPLIMIT_REPEAT_S,
+              "a lost repeat plus the reader's poll jitter must not drop a limit");
+static_assert(AA_SPLIMIT_TTL_S >= 3 * AA_SPLIMIT_REFRESH_S,
+              "a lost refresh plus repeat jitter must not expire a limit");
 
 // Datagram header, immediately followed by `len` raw AA frame bytes (the full
 // frame including its leading 2-byte big-endian msgId). 8 bytes, gap-free.

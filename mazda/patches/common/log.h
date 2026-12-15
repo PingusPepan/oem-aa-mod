@@ -51,6 +51,9 @@
 #  define LOG_TAG "CORE"
 #endif
 
+// A program that logs elsewhere (aa_splimit: syslog) defines LOG_EMIT before
+// including; tag is the level letter as a string literal.
+#ifndef LOG_EMIT
 #define LOG_EMIT(tag, fmt, ...)                                                \
     do {                                                                       \
         std::fprintf(stderr,                                                   \
@@ -58,6 +61,7 @@
                      ##__VA_ARGS__);                                           \
         std::fflush(stderr);                                                   \
     } while (0)
+#endif
 
 // Keep the format string type-checked even when the level is
 // compiled out. `if (false)` is folded by the compiler at all

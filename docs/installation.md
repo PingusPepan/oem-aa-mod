@@ -20,9 +20,10 @@ everything the on-device install needs:
 ```
 oem-aa-mod-<version>/
   libpatch-blmjciaapa.so              # -> /data_persist/oem-aa-mod/
-  libpatch-svcjcinavi.so              # -> /data_persist/oem-aa-mod/ (optional; HUD merge + compass)
+  libpatch-svcjcinavi.so              # -> /data_persist/oem-aa-mod/ (HUD with hud_transport = svcnavi, the default; compass)
   libpatch-aap_service.so             # -> /data_persist/oem-aa-mod/ (optional; protocol v1.6)
   aaw_listend, aaw_handler            # -> /data_persist/oem-aa-mod/ (optional; wireless AA, mode 0755)
+  aa_splimit                          # -> /data_persist/oem-aa-mod/ (optional; AA speed limit, mode 0755)
   resources/
     aap_system_attributes.xml         # -> /etc/
     aap_system_attributes_UCP.xml     # -> /etc/
@@ -30,14 +31,17 @@ oem-aa-mod-<version>/
     wl/start-aa-ap.sh                 # -> /data_persist/wl/ (optional; wireless AA AP, both setups)
     wl/reset-aa-dongle.sh             # -> /data_persist/wl/ (optional; wireless AA USB adapter recovery)
     wl/sm.conf.snippet                # boot entry for start-aa-ap.sh (wireless AA, USB adapter only)
+    splimit/countries.bin             # -> /data_persist/oem-aa-mod/splimit/ (optional; AA speed limit)
+    splimit/gmaps/                    # -> /data_persist/oem-aa-mod/splimit/gmaps/ (optional; AA speed limit)
+    splimit/sm.conf.snippet           # boot entry for aa_splimit (AA speed limit; see docs/speed_limit.md)
 ```
 
 These shims are per-service `LD_PRELOAD` libraries, each scoped to the
 single `sm_svclauncher` PID hosting its target service. Installing is
 two on-device steps: drop the binaries somewhere `sm` can read them at
 boot, then tell `sm.conf` to preload each one for its service
-(`jciAAPA` for the Android Auto shim, and optionally `jcinavi` for the
-HUD-merge shim).
+(`jciAAPA` for the Android Auto shim, and `jcinavi` for the
+HUD-merge shim, needed for the HUD with `hud_transport = svcnavi`).
 
 > All commands below assume a root shell on the CMU (telnet/SSH after
 > the usual jailbreak; the standard JCI dev shell works).
@@ -51,8 +55,9 @@ dedicated subdirectory so the mod's files are easy to find and remove:
 ```sh
 mkdir -p /data_persist/oem-aa-mod
 cp /mnt/sdb1/libpatch-blmjciaapa.so /data_persist/oem-aa-mod/
-# Optional: the HUD-merge shim (only useful with the nav SD card; see
-# hud_transport=svcnavi under Configuration below).
+# Optional: the HUD-merge shim (HUD merge and speed limit with
+# hud_transport=svcnavi, and compass_always_on; works with or without the
+# nav SD card; see Configuration below).
 cp /mnt/sdb1/libpatch-svcjcinavi.so /data_persist/oem-aa-mod/
 # Optional: the protocol v1.6 shim (only needed for use_protocol_v1_6=true;
 # enables lane guidance on the HUD; see Configuration below). Inert unless
@@ -61,6 +66,8 @@ cp /mnt/sdb1/libpatch-aap_service.so /data_persist/oem-aa-mod/
 # Optional: runtime config (see Configuration below). Omit it to use
 # the built-in defaults.
 cp /mnt/sdb1/libpatch.conf /data_persist/oem-aa-mod/
+# Optional: the Android Auto speed limit (aa_splimit + resources/splimit/)
+# has its own install steps: docs/speed_limit.md, "Install".
 chmod 0644 /data_persist/oem-aa-mod/libpatch-*.so
 sync
 ```
@@ -69,8 +76,8 @@ sync
 writes, and without an explicit flush a power cycle before the next
 write-back can leave the file truncated or missing.
 
-The `libpatch-svcjcinavi.so` and `libpatch.conf` lines are optional:
-copy `libpatch-svcjcinavi.so` if you want the HUD-merge shim or
+The `libpatch-svcjcinavi.so` and `libpatch.conf` lines depend on the setup:
+copy `libpatch-svcjcinavi.so` for the HUD with `hud_transport = svcnavi` (the default) or
 `compass_always_on` (it self-disables in any process that isn't the nav
 service), and
 `libpatch.conf` only if you want to override defaults. The two libraries
@@ -113,9 +120,11 @@ want to patch.
 </service>
 ```
 
-**`jcinavi`** (optional — needed for the HUD-merge shim, which in turn
-needs `hud_transport = svcnavi` and the navigation SD card, and/or for
-`compass_always_on`, which needs neither). Find the
+**`jcinavi`** (required with `hud_transport = svcnavi`, the default, and
+for `compass_always_on`; neither needs the navigation SD card). Without
+it, `hud_transport = svcnavi` sends the HUD frames through an unpatched
+navigation service and the HUD can show a wrong speed limit; a unit that
+does not preload it uses `hud_transport = vbs`. Find the
 `<service … name="jcinavi" …>` block and add the same env var inside it:
 
 ```xml
@@ -189,9 +198,10 @@ ignoring the rest. A sample is shipped at
 [resources/libpatch.conf](../resources/libpatch.conf).
 
 The file is entirely optional — if it is missing, or a key is omitted,
-the built-in default is used. Syntax is one `key = value` per line; `#`
-begins a comment; whitespace around keys/values is ignored; keys are
-case-insensitive.
+the built-in default is used. Syntax is one `key = value` per line; a
+line starting with `#` is a comment (a `#` later in a line is part of the
+value, so keep comments on their own line); whitespace around keys/values
+is ignored; keys are case-insensitive.
 
 | Key | Values | Default | Effect |
 | --- | --- | --- | --- |
@@ -204,6 +214,9 @@ case-insensitive.
 | `use_protocol_v1_6` | `true` / `false` | `false` | Advertise Android Auto GAL 1.6 so the phone sends the 1.6 navigation protocol (maneuver / lanes / distance) for the HUD. Read by the `aap_service` shim; requires it to be preloaded (see the note below). |
 | `roundabout_prepend_exit_number` | `true` / `false` | `false` | For a roundabout that gives an exit number but no exit angle (GAL 1.6 only), prepend its number to the HUD street name. |
 | `aa_audio_low_latency` | `true` / `false` | `false` | Fix Android Auto guidance-audio clipping at the head, beginning, and tail of prompts — one switch for the whole audio-cutoff fix. Needs **both** the `aap_service` and `blmjciaapa` shims preloaded (see the note below). |
+| `aa_speed_limit` | `true` / `false` | `false` | Show the speed limit from the Android Auto screen on the HUD in place of the OEM nav limit (the OEM limit is the fallback while AA shows none); the traffic-sign camera reads it too. Advisory only (can be wrong or late). Needs `hud = true`, the `aa_splimit` reader and its data — see [speed_limit.md](speed_limit.md). |
+| `aa_speed_limit_flavors` | `auto` / list | `auto` | Which navigation apps' signs are read, in order (`auto`: every installed one, by priority; or e.g. `gmaps`). |
+| `aa_speed_limit_preferred_flavor` | name | (none) | One app tried first, whatever the order above. |
 | `wireless` | `true` / `false` | `false` | Enable wireless Android Auto. Needs extra setup on the unit — see the note below. |
 | `aa_ssid`, `aa_psk`, `aa_channel`, `aa_security`, `aa_iface`, `aa_bssid`, `aa_hidden`, `aa_tcp_ip`, `aa_tcp_port`, `aa_ap_ip` | strings / ints | see [`libpatch.conf`](../resources/libpatch.conf) | Wireless AP credentials and AA TCP endpoint. Only used when `wireless = true`. |
 
@@ -214,14 +227,14 @@ are all accepted.
 
 - **`svcnavi`** (default) — emit guidance to the OEM `svcjcinavi`
   navigation service, which becomes the single writer of the HUD frame.
-  Required for the speed-limit display and clean coexistence with OEM
-  nav, but needs the navigation SD card.
+  Needed for clean coexistence with OEM nav; `svcjcinavi` runs with or
+  without the navigation SD card.
   The *HUD-merge* part of `libpatch-svcjcinavi.so` only matters with this
-  transport; its `compass_always_on` part is independent of both the
-  transport and the SD card. (`svcjcinavi` is accepted as an alias.)
-- **`vbs`** — write the HUD frame directly to `com.jci.vbs.navi`. Works
-  with no navigation SD card, but it is one of two writers, so it can
-  conflict with OEM nav guidance.
+  transport; its `compass_always_on` part is independent of the
+  transport. (`svcjcinavi` is accepted as an alias.)
+- **`vbs`** — write the HUD frame directly to `com.jci.vbs.navi`, for
+  units that do not preload `libpatch-svcjcinavi.so`. It is one of two
+  writers, so it can conflict with OEM nav guidance.
 
 - **`force_street_name`** controls whether the Android Auto street name is
 shown on the HUD's secondary line:
