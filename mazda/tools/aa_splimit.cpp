@@ -9,9 +9,8 @@
 // repeat). Unit, HUD output and TSR handling are done in the shim.
 //
 // Configured in libpatch.conf: aa_speed_limit = false exits at once;
-// aa_speed_limit_flavors = auto (every installed flavour, by the priority in
-// its flavor.conf) or a list in the order to try; aa_speed_limit_preferred_flavor
-// goes first either way.
+// aa_speed_limit_flavors lists the flavours to try first, in order; every
+// other installed flavour follows, by the priority in its flavor.conf.
 //
 // Kept light:
 //   * runs at SCHED_IDLE, and only while the overlay is shown with AA on it;
@@ -23,6 +22,9 @@
 // app's signs. Per sign: locate (tracked position, anchors, band search) ->
 // outline check (red ring or black frame, white interior) -> digits (Otsu,
 // column spans, pitch split, per-digit NCC) -> value rule -> debounce.
+// Flavour geometry is scaled to the density and pixel aspect ratio the phone
+// draws at, from the AA attribute XML jciAAPA loads: read once at start, and
+// again on SIGHUP.
 //
 // Logs to the running log through syslog. LOG_LEVEL gates the lines at build
 // time as in the shims: a release build logs errors only.
@@ -78,7 +80,7 @@ const int kMaxSigns     = 8;
 const int kMaxAnchors   = 8;
 const int kMaxTpl       = 128;
 const int kMaxWin       = 128;   // sign window side (px)
-const int kWinMargin    = 12;    // window = sign size + this, centred on the sign
+const int kWinMargin    = 12;    // window = sign size + this, centred on the sign (at kRefDensity)
 const int kMaxDigits    = 3;
 const int kDW           = 12;    // normalised digit patch
 const int kDH           = 20;
@@ -111,6 +113,21 @@ const char kConfPath[] = "/data_persist/oem-aa-mod/libpatch.conf";
 const char kDataDir[]  = "/data_persist/oem-aa-mod/splimit";
 const int  kRawW = 800, kRawH = 480;  // --raw frame size (the overlay's)
 
+// The AA attribute XML jciAAPA hands to the AA stack: the pure one when it
+// runs with "new_hw" (sm_WCP.conf on a WCP board, or the blmjciaapa shim with
+// wireless = true), else the _UCP one. Its 800x480 <resolution> gives the
+// density and pixel aspect ratio the phone draws at.
+const char kXmlPure[] = "/etc/aap_system_attributes.xml";
+const char kXmlUcp[]  = "/etc/aap_system_attributes_UCP.xml";
+// The board-type inputs the boot script reads: both readable as 0/1 and
+// either at 1 is a WCP board, which boots sm_WCP.conf.
+const char kGpioWcp1[] = "/sys/class/gpio/DI_TP1056/value";
+const char kGpioWcp2[] = "/sys/class/gpio/DI_TP1029/value";
+// What every flavor.conf and the gate insets are measured at: the shipped
+// XMLs' density and par (x 10^4), on the 800x480 screen.
+const int  kRefDensity = 141, kRefPar = 10670;
+const int  kRefW = 800, kRefH = 480;
+
 // ---- small utils ----------------------------------------------------------
 
 uint64_t now_ms() {
@@ -128,8 +145,10 @@ uint64_t cpu_us() {
 }
 
 volatile sig_atomic_t g_stop = 0;
+volatile sig_atomic_t g_reload = 0;   // SIGHUP: read the AA density again
 
 void on_signal(int) { g_stop = 1; }
+void on_hup(int) { g_reload = 1; }
 
 inline int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
@@ -361,6 +380,15 @@ struct Sign {
     int   ntpl       = 0;
     int   tpl_digits = 0;          // bitmask of digits that have a template
     int   seed_digits = 0;         // ... of those, only a seed
+    // The geometry as written (at kRefDensity, kRefPar); box_w .. band above
+    // are it scaled to the AA density in use (scale_sign).
+    struct Geo {
+        int box_w, box_h, digit_h, digit_pitch;
+        int anchors[kMaxAnchors][2];
+        int band[4];
+    } conf;
+    int   win_mx     = kWinMargin, win_my = kWinMargin;   // window margin at that density
+    bool  usable     = true;       // false: out of range at the density in use
 
     // runtime
     bool     have_last = false;
@@ -451,6 +479,12 @@ bool finish_sign(Sign *s, const char *data, const char *flavour, const char *sec
              s->digit_h, s->digit_pitch, s->value_min, s->value_max);
         return false;
     }
+    s->conf.box_w = s->box_w;
+    s->conf.box_h = s->box_h;
+    s->conf.digit_h = s->digit_h;
+    s->conf.digit_pitch = s->digit_pitch;
+    memcpy(s->conf.anchors, s->anchors, sizeof s->conf.anchors);
+    memcpy(s->conf.band, s->band, sizeof s->conf.band);
     if (s->design == DESIGN_CLASSIC) {   // a design section has its section's
         s->tpl = static_cast<Tpl *>(calloc(kMaxTpl, sizeof(Tpl)));
         if (!s->tpl) return false;
@@ -1034,8 +1068,8 @@ int read_digits(const Sign *s, int ww, int wh, Result *res) {
 // The window looked at for a sign centred at (cx, cy); false if it is not
 // entirely on screen.
 bool sign_window(const Source *src, const Sign *s, int cx, int cy, int *wx, int *wy, int *ww, int *wh) {
-    *ww = s->box_w + kWinMargin;
-    *wh = s->box_h + kWinMargin;
+    *ww = s->box_w + s->win_mx;
+    *wh = s->box_h + s->win_my;
     *wx = cx - *ww / 2;
     *wy = cy - *wh / 2;
     return *wx >= 0 && *wy >= 0 && *wx + *ww <= src->w && *wy + *wh <= src->h;
@@ -1099,11 +1133,83 @@ int verify_at(const Source *src, Sign *s, int cx, int cy, Result *res, bool allo
 // connected components of sign size become candidate centres.
 struct Band {
     int      cap = 0;                 // pixels the per-pixel buffers hold
-    size_t   raw_cap = 0;             // bytes raw holds (one band row)
-    uint8_t *raw = nullptr, *mask = nullptr, *tmp = nullptr;
+    uint8_t *mask = nullptr, *tmp = nullptr;
     int     *lab = nullptr, *par = nullptr, *bx0 = nullptr, *by0 = nullptr, *bx1 = nullptr, *by1 = nullptr;
 };
 Band g_band;
+
+// The band at half resolution (every second pixel of every second row: one
+// sample per UYVY macropixel) as hue, saturation, value. Converted once per
+// tick, only where a search asks, and shared by every sign's search: all signs
+// usually search the same band, and only their colour rules differ.
+struct HsvGrid {
+    int       x0 = 0, y0 = 0;         // origin on the screen, px (even)
+    int       w = 0, h = 0;           // size in samples
+    uint8_t  *hsv = nullptr;          // w * h * 3
+    uint32_t *stamp = nullptr;        // per row: the tick its samples are from
+    int      *c0 = nullptr, *c1 = nullptr;   // per row: samples [c0, c1) are current
+    uint8_t  *raw = nullptr;          // one row of UYVY
+};
+HsvGrid g_hsv;
+uint32_t g_tick = 1;                  // bumped every tick
+
+void hsv_free(HsvGrid *G) {
+    free(G->hsv); free(G->stamp); free(G->c0); free(G->c1); free(G->raw);
+    *G = HsvGrid();
+}
+
+// Make the grid cover sw x sh samples from (x0, y0), both even: it grows to
+// the union with what it covers (a new density can move a band), never shrinks.
+bool hsv_cover(int x0, int y0, int sw, int sh) {
+    HsvGrid &G = g_hsv;
+    int nx0 = x0, ny0 = y0, nx1 = x0 + sw * 2, ny1 = y0 + sh * 2;
+    if (G.hsv) {
+        const int gx1 = G.x0 + G.w * 2, gy1 = G.y0 + G.h * 2;
+        if (nx0 >= G.x0 && ny0 >= G.y0 && nx1 <= gx1 && ny1 <= gy1) return true;
+        if (G.x0 < nx0) nx0 = G.x0;
+        if (G.y0 < ny0) ny0 = G.y0;
+        if (gx1 > nx1) nx1 = gx1;
+        if (gy1 > ny1) ny1 = gy1;
+    }
+    hsv_free(&G);
+    const int w = (nx1 - nx0) / 2, h = (ny1 - ny0) / 2;
+    G.hsv = static_cast<uint8_t *>(malloc(static_cast<size_t>(w) * h * 3));
+    G.stamp = static_cast<uint32_t *>(calloc(h, sizeof(uint32_t)));
+    G.c0 = static_cast<int *>(malloc(sizeof(int) * h));
+    G.c1 = static_cast<int *>(malloc(sizeof(int) * h));
+    G.raw = static_cast<uint8_t *>(malloc(static_cast<size_t>(w) * 4));
+    if (!G.hsv || !G.stamp || !G.c0 || !G.c1 || !G.raw) {
+        hsv_free(&G);
+        return false;
+    }
+    G.x0 = nx0; G.y0 = ny0; G.w = w; G.h = h;
+    return true;
+}
+
+void hsv_convert(const Source *src, int r, int a, int b) {
+    HsvGrid &G = g_hsv;
+    const size_t n = static_cast<size_t>(b - a) * 4;
+    memcpy(G.raw, src_row(src, G.y0 + r * 2) + (G.x0 + a * 2) * 2, n);   // one read of the fb
+    uint8_t *o = G.hsv + (static_cast<size_t>(r) * G.w + a) * 3;
+    for (const uint8_t *p = G.raw; p < G.raw + n; p += 4, o += 3) {
+        uint8_t c[3];
+        yuv_rgb(p[1], p[0], p[2], c);
+        int h, sat, v;
+        rgb2hsv(c[0], c[1], c[2], &h, &sat, &v);
+        o[0] = static_cast<uint8_t>(h);
+        o[1] = static_cast<uint8_t>(sat);
+        o[2] = static_cast<uint8_t>(v);
+    }
+}
+
+// Row r of the grid with samples [a, b) current for this tick.
+const uint8_t *hsv_row(const Source *src, int r, int a, int b) {
+    HsvGrid &G = g_hsv;
+    if (G.stamp[r] != g_tick) { G.stamp[r] = g_tick; G.c0[r] = G.c1[r] = a; }
+    if (a < G.c0[r]) { hsv_convert(src, r, a, G.c0[r]); G.c0[r] = a; }
+    if (b > G.c1[r]) { hsv_convert(src, r, G.c1[r], b); G.c1[r] = b; }
+    return G.hsv + static_cast<size_t>(r) * G.w * 3;
+}
 
 int uf_find(int *p, int x) {
     int r = x;
@@ -1120,16 +1226,12 @@ int band_search(const Source *src, const Sign *fl, int cand[][2]) {
     if (y1 > src->h) y1 = src->h;
     int w = (x1 - (x0 & ~1)) & ~1;
     x0 &= ~1;
+    y0 &= ~1;                         // the grid samples even rows
     if (w <= 4 || y1 - y0 <= 4) return 0;
     const int sw = w / 2, sh = (y1 - y0) / 2, n = sw * sh;
+    if (!hsv_cover(x0, y0, sw, sh)) return 0;
+    const int gx = (x0 - g_hsv.x0) / 2, gy = (y0 - g_hsv.y0) / 2;
     Band &B = g_band;
-    const size_t row_bytes = static_cast<size_t>(w) * 2;
-    if (row_bytes > B.raw_cap) {
-        free(B.raw);
-        B.raw = static_cast<uint8_t *>(malloc(row_bytes));
-        B.raw_cap = B.raw ? row_bytes : 0;
-        if (!B.raw) return 0;
-    }
     if (n > B.cap) {
         free(B.mask); free(B.tmp);
         free(B.lab); free(B.par); free(B.bx0); free(B.by0); free(B.bx1); free(B.by1);
@@ -1147,17 +1249,9 @@ int band_search(const Source *src, const Sign *fl, int cand[][2]) {
         }
         B.cap = n;
     }
-    // Every second row, every second pixel (one per UYVY macropixel).
     for (int sy = 0; sy < sh; sy++) {
-        memcpy(B.raw, src_row(src, y0 + sy * 2) + x0 * 2, row_bytes);
-        const uint8_t *p = B.raw;
-        for (int sx = 0; sx < sw; sx++, p += 4) {
-            uint8_t c[3];
-            yuv_rgb(p[1], p[0], p[2], c);
-            int h, s, vv;
-            rgb2hsv(c[0], c[1], c[2], &h, &s, &vv);
-            B.tmp[sy * sw + sx] = is_mark(fl, h, s, vv);
-        }
+        const uint8_t *p = hsv_row(src, gy + sy, gx, gx + sw) + gx * 3;
+        for (int sx = 0; sx < sw; sx++, p += 3) B.tmp[sy * sw + sx] = is_mark(fl, p[0], p[1], p[2]);
     }
     // Cross dilation joins the ring arcs the subsampling broke.
     for (int y = 0; y < sh; y++)
@@ -1214,9 +1308,9 @@ int band_search(const Source *src, const Sign *fl, int cand[][2]) {
 // AA draws its app bar on a near-black strip along one screen edge: left or
 // right (rail) or bottom: the classic design (aa2026: see aa2026_present).
 // Anything else on the overlay (backup camera) has no such strip. Samples the
-// middle half of each strip, `inset` px in.
-bool aa_chrome_present(const Source *s, int inset) {
-    const int xs[2] = {inset, s->w - 1 - inset};
+// middle half of each strip, `ix` px in from the side edges, `iy` from the bottom.
+bool aa_chrome_present(const Source *s, int ix, int iy) {
+    const int xs[2] = {ix, s->w - 1 - ix};
     for (int k = 0; k < 2; k++) {
         bool dark = true;
         for (int y = s->h / 4; y < s->h * 3 / 4 && dark; y += s->h / 16)
@@ -1225,7 +1319,7 @@ bool aa_chrome_present(const Source *s, int inset) {
     }
     bool dark = true;
     for (int x = s->w / 4; x < s->w * 3 / 4 && dark; x += s->w / 16)
-        dark = src_y(s, x, s->h - 1 - inset) <= 50;
+        dark = src_y(s, x, s->h - 1 - iy) <= 50;
     return dark;
 }
 
@@ -1268,17 +1362,174 @@ bool aa2026_bar_strip(const Source *s, bool vertical, int at) {
 // masked black, and the app bar floats a few px in from one edge (left or
 // right, or bottom), white or near-black with the theme. The camera and other
 // overlay content have neither.
-bool aa2026_present(const Source *s, int inset) {
+bool aa2026_present(const Source *s, int ix, int iy) {
     const int c = kAa2026CornerPx;
     if (src_y(s, c, c) > kAa2026DarkMax || src_y(s, s->w - 1 - c, c) > kAa2026DarkMax ||
         src_y(s, c, s->h - 1 - c) > kAa2026DarkMax || src_y(s, s->w - 1 - c, s->h - 1 - c) > kAa2026DarkMax)
         return false;
-    return aa2026_bar_strip(s, true, inset) || aa2026_bar_strip(s, true, s->w - 1 - inset) ||
-           aa2026_bar_strip(s, false, inset);
+    return aa2026_bar_strip(s, true, ix) || aa2026_bar_strip(s, true, s->w - 1 - ix) ||
+           aa2026_bar_strip(s, false, iy);
+}
+
+// ---- AA density -------------------------------------------------------------
+//
+// The phone draws AA at the density (dpi) and pixel aspect ratio the attribute
+// XML gives, so every size and position on the screen follows them: height
+// with the density, width with the density over the par. Every flavor.conf
+// and the gate insets are measured at kRefDensity, kRefPar and scaled to the
+// one in use. Read once at start; SIGHUP reads it again (after the XML is
+// changed).
+
+struct Video {
+    int  density = 0;              // 0: unknown, geometry used as written
+    int  par     = 0;              // x 10^4
+    char xml[64] = "";
+    const char *why = "";          // why that XML
+};
+
+// App-bar gate sample insets (aa_chrome_present, aa2026_present) at the
+// density in use.
+int g_gate_ix = kGateInset, g_gate_iy = kGateInset;
+int g_aa2026_ix = kAa2026Inset, g_aa2026_iy = kAa2026Inset;
+
+// A board-type input: 0 or 1, -1 if unreadable or anything else.
+int read_gpio(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char c = 0;
+    const ssize_t n = read(fd, &c, 1);
+    close(fd);
+    return n == 1 && (c == '0' || c == '1') ? c - '0' : -1;
+}
+
+// The XML jciAAPA loads (see kXmlPure).
+const char *video_xml(bool wireless, const char **why) {
+    if (wireless) { *why = "wireless = true"; return kXmlPure; }
+    const int a = read_gpio(kGpioWcp1), b = read_gpio(kGpioWcp2);
+    if (a >= 0 && b >= 0 && (a || b)) { *why = "WCP board"; return kXmlPure; }
+    *why = "not a WCP board";
+    return kXmlUcp;
+}
+
+// <tag>N</tag> inside the NUL-terminated block, or -1.
+int xml_int(const char *block, const char *tag) {
+    char open_tag[32];
+    snprintf(open_tag, sizeof open_tag, "<%s>", tag);
+    const char *p = strstr(block, open_tag);
+    return p ? static_cast<int>(strtol(p + strlen(open_tag), nullptr, 10)) : -1;
+}
+
+// Density and par of the 800x480 <resolution> in the XML (comments skipped).
+// Only the <par> inside that <resolution> counts; missing, it is kRefPar
+// (the 800x480 panel's 10670).
+void read_video(const char *xml_arg, bool wireless, Video *v) {
+    *v = Video();
+    const char *path = xml_arg ? xml_arg : video_xml(wireless, &v->why);
+    if (xml_arg) v->why = "--xml";
+    snprintf(v->xml, sizeof v->xml, "%s", path);
+    static char buf[65536];
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        LOGW("%s (%s): %s; flavour geometry used as written", path, v->why, strerror(errno));
+        return;
+    }
+    const size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    for (char *c = strstr(buf, "<!--"); c; c = strstr(c, "<!--")) {
+        char *e = strstr(c + 4, "-->");
+        const size_t len = e ? static_cast<size_t>(e + 3 - c) : strlen(c);
+        memset(c, ' ', len);
+        c += len;
+    }
+    for (char *r = strstr(buf, "<resolution>"); r; r = strstr(r, "<resolution>")) {
+        char *e = strstr(r, "</resolution>");
+        if (!e) break;
+        *e = 0;
+        int w = 0, h = 0;
+        const char *val = strstr(r, "<value>");
+        const int density = xml_int(r, "density"), par = xml_int(r, "par");
+        r = e + 1;
+        if (!val || sscanf(val + 7, " %dx%d", &w, &h) != 2 || w != kRefW || h != kRefH) continue;
+        if (density < 0) break;
+        if (density < 20 || density > 1000 || (par >= 0 && (par < 1000 || par > 100000))) {
+            LOGW("%s: 800x480 density %d par %d out of range; flavour geometry used as written",
+                 path, density, par);
+            return;
+        }
+        v->density = density;
+        v->par = par < 0 ? kRefPar : par;
+        LOGD("AA density %d par %d, from %s (%s)", v->density, v->par, path, v->why);
+        return;
+    }
+    LOGW("%s (%s): no 800x480 <resolution> with a <density>; flavour geometry used as written",
+         path, v->why);
+}
+
+inline int iround(double d) { return static_cast<int>(lround(d)); }
+
+// A position scaled from the nearer screen edge: AA lays its screen out from
+// the edges, so a point in the right (bottom) half keeps its scaled distance
+// from the right (bottom) edge.
+inline int scale_pos(int p, double k, int ref) {
+    return p * 2 < ref ? iround(p * k) : ref - iround((ref - p) * k);
+}
+
+// Height and width factors from kRefDensity, kRefPar to the density in use
+// (1 if that is unknown).
+void video_factors(const Video &v, double *sx, double *sy) {
+    *sx = *sy = 1;
+    if (v.density <= 0) return;
+    *sy = static_cast<double>(v.density) / kRefDensity;
+    *sx = *sy * kRefPar / v.par;
+}
+
+// The sign's geometry at the density in use, from the flavor.conf values. The
+// tracked position is dropped: the sign is found again at the new size.
+void scale_sign(Sign *s, const Video &v, double sx, double sy) {
+    const Sign::Geo &g = s->conf;
+    s->box_w = iround(g.box_w * sx);
+    s->box_h = iround(g.box_h * sy);
+    s->digit_h = iround(g.digit_h * sy);
+    s->digit_pitch = iround(g.digit_pitch * sx);
+    for (int a = 0; a < s->nanchors; a++) {
+        s->anchors[a][0] = scale_pos(g.anchors[a][0], sx, kRefW);
+        s->anchors[a][1] = scale_pos(g.anchors[a][1], sy, kRefH);
+    }
+    s->band[0] = scale_pos(g.band[0], sx, kRefW);
+    s->band[1] = scale_pos(g.band[1], sy, kRefH);
+    s->band[2] = scale_pos(g.band[2], sx, kRefW);
+    s->band[3] = scale_pos(g.band[3], sy, kRefH);
+    s->win_mx = iround(kWinMargin * sx);
+    s->win_my = iround(kWinMargin * sy);
+    s->have_last = false;
+    s->last_read = false;
+    s->search_wait = 0;
+    s->search_miss = 0;
+    s->usable = s->box_w + s->win_mx + 2 <= kMaxWin && s->box_h + s->win_my + 2 <= kMaxWin &&
+                s->box_w >= 8 && s->box_h >= 8 && s->digit_h >= 4 && s->digit_pitch >= 2;
+    if (!s->usable)
+        LOGE("sign %s: size %dx%d, digit_h %d, digit_pitch %d at AA density %d par %d: out of range, "
+             "not used", s->name, s->box_w, s->box_h, s->digit_h, s->digit_pitch, v.density, v.par);
+    else if (sx != 1 || sy != 1)
+        LOGD("sign %s: at AA density %d par %d: size %dx%d digit_h %d digit_pitch %d",
+             s->name, v.density, v.par, s->box_w, s->box_h, s->digit_h, s->digit_pitch);
+}
+
+// Every sign and the gate insets at the density in use.
+void apply_video(Sign *fl, int nfl, const Video &v) {
+    double sx, sy;
+    video_factors(v, &sx, &sy);
+    for (int i = 0; i < nfl; i++) scale_sign(&fl[i], v, sx, sy);
+    g_gate_ix = iround(kGateInset * sx) > 0 ? iround(kGateInset * sx) : 1;
+    g_gate_iy = iround(kGateInset * sy) > 0 ? iround(kGateInset * sy) : 1;
+    g_aa2026_ix = iround(kAa2026Inset * sx) > 0 ? iround(kAa2026Inset * sx) : 1;
+    g_aa2026_iy = iround(kAa2026Inset * sy) > 0 ? iround(kAa2026Inset * sy) : 1;
 }
 
 bool design_present(const Source *s, int d) {
-    return d == DESIGN_CLASSIC ? aa_chrome_present(s, kGateInset) : aa2026_present(s, kAa2026Inset);
+    return d == DESIGN_CLASSIC ? aa_chrome_present(s, g_gate_ix, g_gate_iy)
+                               : aa2026_present(s, g_aa2026_ix, g_aa2026_iy);
 }
 
 // The AA screen design on the overlay, -1 if none (not AA). The design seen
@@ -1422,8 +1673,8 @@ bool snap_frame(const Source *s, const char *path) {
 
 struct Conf {
     bool enabled = false;
-    char flavors[128] = "auto";
-    char preferred[64] = "";
+    bool wireless = false;         // which attribute XML jciAAPA loads (video_xml)
+    char flavors[128] = "";        // tried first, in this order; the rest follow
 };
 
 void conf_key(const char *key, const char *val, void *ud) {
@@ -1433,17 +1684,26 @@ void conf_key(const char *key, const char *val, void *ud) {
         if (!c->enabled && libpatch_config::parse_bool(val, true))
             LOGW("aa_speed_limit = '%s' is not true/false, treated as false", val);
     }
-    else if (!strcasecmp(key, "aa_speed_limit_flavors") && val[0])
+    else if (!strcasecmp(key, "aa_speed_limit_flavors"))
         snprintf(c->flavors, sizeof c->flavors, "%s", val);
-    else if (!strcasecmp(key, "aa_speed_limit_preferred_flavor"))
-        snprintf(c->preferred, sizeof c->preferred, "%s", val);
+    else if (!strcasecmp(key, "wireless"))
+        c->wireless = libpatch_config::parse_bool(val, c->wireless);
 }
 
 // libpatch.conf read with the shims' own parser, so the reader and the shims
-// always agree on what is set. Only the aa_speed_limit keys matter here.
+// always agree on what is set. Only the aa_speed_limit keys and wireless
+// matter here.
 void read_conf(const char *path, Conf *c) {
     if (!libpatch_config::parse_file(path, conf_key, c))
         LOGW("config %s not readable (%s), aa_speed_limit stays false", path, strerror(errno));
+}
+
+// Two signs of the same flavour ("<flavour>/..." names).
+bool same_flavour(const Sign *a, const Sign *b) {
+    const char *sa = strchr(a->name, '/'), *sb = strchr(b->name, '/');
+    const size_t la = sa ? static_cast<size_t>(sa - a->name) : strlen(a->name);
+    const size_t lb = sb ? static_cast<size_t>(sb - b->name) : strlen(b->name);
+    return la == lb && !memcmp(a->name, b->name, la);
 }
 
 // The priority line of a flavour's flavor.conf (before its first section);
@@ -1468,9 +1728,9 @@ int flavour_priority(const char *data, const char *flavour) {
     return prio;
 }
 
-// "auto": every installed flavour (a folder with a flavor.conf), by priority,
-// then name. Writes "name(prio),..." to desc for the log.
-void auto_flavours(const char *data, char *list, size_t list_sz, char *desc, size_t desc_sz) {
+// Every installed flavour (a folder with a flavor.conf), by priority, then
+// name. Writes "name(prio),..." to desc for the log.
+void installed_flavours(const char *data, char *list, size_t list_sz, char *desc, size_t desc_sz) {
     struct Fl { char name[64]; int prio; } fls[16];
     int n = 0;
     list[0] = desc[0] = 0;
@@ -1497,6 +1757,39 @@ void auto_flavours(const char *data, char *list, size_t list_sz, char *desc, siz
         dout += snprintf(desc + dout, dout < desc_sz ? desc_sz - dout : 0, "%s%s(%d)", i ? ", " : "",
                          fls[i].name, fls[i].prio);
     }
+}
+
+// Next entry of a comma-separated list, trimmed; false once the list is done.
+bool next_entry(const char *&p, char *tok, size_t tok_sz) {
+    while (*p == ',' || *p == ' ' || *p == '\t') p++;
+    if (!*p) return false;
+    const char *end = strchr(p, ',');
+    if (!end) end = p + strlen(p);
+    size_t len = static_cast<size_t>(end - p);
+    while (len && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+    if (len >= tok_sz) len = tok_sz - 1;
+    memcpy(tok, p, len);
+    tok[len] = 0;
+    p = end;
+    return true;
+}
+
+// Appends name to the comma-separated out unless it is already there.
+void add_flavour(char *out, size_t out_sz, const char *name) {
+    char tok[64];
+    for (const char *p = out; next_entry(p, tok, sizeof tok);)
+        if (!strcmp(tok, name)) return;
+    const size_t o = strlen(out);
+    if (o + 1 < out_sz) snprintf(out + o, out_sz - o, "%s%s", o ? "," : "", name);
+}
+
+// The flavours to run: the configured list in its order, then every other
+// installed flavour, so one added later runs without editing the list.
+void ordered_flavours(const char *configured, const char *installed, char *out, size_t out_sz) {
+    char tok[64];
+    out[0] = 0;
+    for (const char *p = configured; next_entry(p, tok, sizeof tok);) add_flavour(out, out_sz, tok);
+    for (const char *p = installed; next_entry(p, tok, sizeof tok);) add_flavour(out, out_sz, tok);
 }
 
 // ---- limit -> blmjciaapa (nav16 socket) -------------------------------------
@@ -1542,8 +1835,13 @@ void usage() {
         "  --once          one look at the screen: print what is read, exit\n"
         "  --raw FILE      as --once, on a %dx%d UYVY frame from FILE\n"
         "  --harvest DIR   save sign windows and digit patches (up to %d signs)\n"
-        "  --snap DIR      save full frames, every %d s (up to %d, ~1.2 MB each)\n",
-        kDataDir, kConfPath, kDataDir, kRawW, kRawH, kHarvestMax, kSnapEveryMs / 1000, kSnapMax);
+        "  --snap DIR      save full frames, every %d s (up to %d, ~1.2 MB each)\n"
+        "  --xml FILE      AA attribute XML to take the density from (default: the one\n"
+        "                  jciAAPA loads, %s or %s)\n"
+        "SIGHUP reads the AA density again (not in --once, --raw, --flavor,\n"
+        "--harvest or --snap runs: there it ends the run).\n",
+        kDataDir, kConfPath, kDataDir, kRawW, kRawH, kHarvestMax, kSnapEveryMs / 1000, kSnapMax,
+        kXmlPure, kXmlUcp);
 }
 
 void log_line(char level, const char *fmt, ...) {
@@ -1559,7 +1857,7 @@ void log_line(char level, const char *fmt, ...) {
 
 int main(int argc, char **argv) {
     const char *conf_path = kConfPath, *data = kDataDir, *flavor_arg = nullptr;
-    const char *raw = nullptr, *harvest = nullptr, *snapdir = nullptr;
+    const char *raw = nullptr, *harvest = nullptr, *snapdir = nullptr, *xml = nullptr;
     bool once = false;
     // Unknown options are ignored, never fatal: a stale manifest entry must
     // not stop the boot-started reader. A following non-option word is taken
@@ -1576,6 +1874,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--raw") && more) raw = argv[++i];
         else if (!strcmp(a, "--harvest") && more) harvest = argv[++i];
         else if (!strcmp(a, "--snap") && more) snapdir = argv[++i];
+        else if (!strcmp(a, "--xml") && more) xml = argv[++i];
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
         else {
             if (n_ignored < static_cast<int>(sizeof ignored / sizeof *ignored)) ignored[n_ignored++] = a;
@@ -1587,6 +1886,10 @@ int main(int argc, char **argv) {
     // the keep folder to the boot-started reader; --once also prints its log
     // lines on stderr. --harvest and --snap only add saving to a normal run.
     const bool diag = once || flavor_arg;
+    // SIGHUP re-reads the AA density in the boot-started reader only. A run
+    // started by hand (test, --harvest, --snap) keeps the default, so it ends
+    // with the session that started it.
+    signal(SIGHUP, diag || harvest || snapdir ? SIG_DFL : on_hup);
     openlog("aa_splimit", LOG_PID | (once ? LOG_PERROR : 0), LOG_USER);
     for (int k = 0; k < n_ignored; k++) LOGW("ignoring unknown option '%s' (see aa_splimit -h)", ignored[k]);
 
@@ -1596,25 +1899,14 @@ int main(int argc, char **argv) {
         LOGD("aa_speed_limit is false, exiting");
         return 0;
     }
-    const char *flavors = flavor_arg ? flavor_arg : conf.flavors;
-    char auto_list[256], auto_desc[320];
-    if (!strcasecmp(flavors, "auto")) {
-        auto_flavours(data, auto_list, sizeof auto_list, auto_desc, sizeof auto_desc);
-        LOGD("flavours (auto): %s", auto_list[0] ? auto_desc : "none");
-        flavors = auto_list;
-    }
-    // The preferred flavour first, then the rest without it.
-    char ordered[300];
-    if (conf.preferred[0] && !flavor_arg) {
-        size_t o = snprintf(ordered, sizeof ordered, "%s", conf.preferred);
-        char rest[256];
-        snprintf(rest, sizeof rest, "%s", flavors);
-        for (char *tok = strtok(rest, ","); tok; tok = strtok(nullptr, ",")) {
-            while (*tok == ' ') tok++;
-            trim(tok);
-            if (*tok && strcmp(tok, conf.preferred) != 0 && o < sizeof ordered)
-                o += snprintf(ordered + o, sizeof ordered - o, ",%s", tok);
-        }
+    // --flavor runs exactly its list; otherwise the configured ones go first
+    // and every other installed flavour follows.
+    const char *flavors = flavor_arg;
+    char installed[256], installed_desc[320], ordered[320];
+    if (!flavors) {
+        installed_flavours(data, installed, sizeof installed, installed_desc, sizeof installed_desc);
+        LOGD("flavours installed: %s", installed[0] ? installed_desc : "none");
+        ordered_flavours(conf.flavors, installed, ordered, sizeof ordered);
         flavors = ordered;
     }
 
@@ -1645,6 +1937,11 @@ int main(int argc, char **argv) {
     // Nothing to read: a restart cannot fix that, so exit 0 (no retries).
     if (!nfl) { LOGE("no usable flavour under %s", data); return 0; }
 
+    // The AA density, once; again only on SIGHUP.
+    Video video;
+    read_video(xml, conf.wireless, &video);
+    apply_video(fl, nfl, video);
+
     Source src;
     if (raw ? !src_open_raw(&src, raw, kRawW, kRawH) : !src_open_fb(&src)) return 1;
     if (harvest) mkdir(harvest, 0755);
@@ -1661,7 +1958,8 @@ int main(int argc, char **argv) {
     static Result alt;                                   // a second look at the anchors
     int held_ndig = 0;
     int committed = -1, cand = -1, cand_n = 0;
-    int sticky = 0;                                      // sign read last
+    int lock = 0;                                        // flavour tried first (a sign of it)
+    int lock_cand = -1, lock_n = 0;                      // another flavour reading in a row
     int last_design = -1;                                // AA screen design seen last
     int sent_value = -2;
     bool send_ok = true;
@@ -1675,7 +1973,16 @@ int main(int argc, char **argv) {
     getrusage(RUSAGE_SELF, &ru0);
 
     while (!g_stop) {
+        if (g_reload) {
+            g_reload = 0;
+            Conf c;                              // only for wireless: which XML
+            read_conf(conf_path, &c);
+            read_video(xml, c.wireless, &video);
+            apply_video(fl, nfl, video);
+            LOGD("reloaded the AA density: %d par %d", video.density, video.par);
+        }
         const uint64_t t0 = cpu_us();
+        g_tick++;                                        // the band grid is stale
 
         // Only look at the overlay while it is shown with AA on it.
         const bool visible = src_visible(&src) && src_tick(&src);
@@ -1692,13 +1999,21 @@ int main(int argc, char **argv) {
 
         const Result *pick = nullptr, *ring_only = nullptr;
         const Sign *pick_fl = nullptr, *ring_fl = nullptr;
+        int pick_f = -1;
         if (gate) {
-            for (int i = 0; i < nfl; i++) {
-                // The sign read last is tried first: one app is on screen at
-                // a time, so the others rarely need a look.
-                const int f = i == 0 ? sticky : i <= sticky ? i - 1 : i;
+            // The locked flavour's signs first, then the rest in the
+            // configured order: a later one only gets a sign every earlier
+            // one fails to read.
+            int order[kMaxSigns], no = 0;
+            for (int f = 0; f < nfl; f++)
+                if (same_flavour(&fl[f], &fl[lock])) order[no++] = f;
+            for (int f = 0; f < nfl; f++)
+                if (!same_flavour(&fl[f], &fl[lock])) order[no++] = f;
+            for (int i = 0; i < no; i++) {
+                const int f = order[i];
                 Sign *F = &fl[f];
-                if (!sign_for_design(F, design)) continue;   // another AA design's
+                // Out of range at this density, or another AA design's.
+                if (!F->usable || !sign_for_design(F, design)) continue;
                 Result *R = &res[f];
                 int st = ST_NONE;
                 uint32_t hash = 0;
@@ -1757,7 +2072,7 @@ int main(int argc, char **argv) {
                 if (st == ST_READ) {
                     pick = R;
                     pick_fl = F;
-                    sticky = f;
+                    pick_f = f;
                     break;
                 }
                 if (!ring_only) {
@@ -1765,6 +2080,22 @@ int main(int argc, char **argv) {
                     ring_fl = F;
                 }
             }
+        }
+        // The lock stays while its flavour reads; it moves only to a flavour
+        // that reads kCommitReads times in a row, so one stray read by
+        // another flavour does not take it.
+        if (pick_f >= 0 && !same_flavour(&fl[pick_f], &fl[lock])) {
+            if (lock_cand >= 0 && same_flavour(&fl[pick_f], &fl[lock_cand])) lock_n++;
+            else { lock_cand = pick_f; lock_n = 1; }
+            if (lock_n >= kCommitReads) {
+                LOGD("flavour lock: %s -> %s", fl[lock].name, fl[pick_f].name);
+                lock = pick_f;
+                lock_cand = -1;
+                lock_n = 0;
+            }
+        } else {
+            lock_cand = -1;
+            lock_n = 0;
         }
 
         const uint64_t now = now_ms();

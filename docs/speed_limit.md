@@ -50,9 +50,9 @@ libpatch-blmjciaapa
   clears ~4 s after the sign is gone. If its own CPU share ever exceeds 1 %, it polls less often.
   It recognises AA by its app bar, which tells the screen design apart (see Android Auto screen
   designs); the design seen last is checked first, so each tick checks only the one on screen.
-  It does nothing while the overlay is hidden or shows something other than AA (e.g. the backup
-  camera). It needs no arguments and logs to the running log (see Logs); a release build writes
-  no files.
+  Its sizes follow the AA screen density (see Screen density). It does nothing while the overlay
+  is hidden or shows something other than AA (e.g. the backup camera). It needs no arguments
+  and logs to the running log (see Logs); a release build writes no files.
 * **Values**: any multiple of 5 from 5 to 180 (`values` in `flavor.conf`); anything else is
   treated as a misread.
 * **Freshness**: the reader repeats the current limit every 20 s. If it stops, the shim drops
@@ -105,19 +105,50 @@ anchors     = 716,445 716,412 455,412 455,384
 | flavour | signs | status |
 |---|---|---|
 | `gmaps` | `[eu]` red ring, `[us]` black-framed rectangle with "MPH" | EU from real frames; US geometry from a real capture, digits from the EU sign |
-| `waze` | — | not yet: no frames captured |
+| `waze` | `[eu]` orange-red ring | EU geometry from real frames; no US sign or `:aa2026` section yet |
 
-Which flavours run is set by `aa_speed_limit_flavors`: `auto` (default) finds every folder under
-`splimit/` with a `flavor.conf` and orders them by its `priority`, then by name; a list
-(`gmaps,waze`) runs exactly those, in that order. `aa_speed_limit_preferred_flavor` puts one
-flavour first whatever that order. The first sign that reads a value wins, and the flavour that
-read last is tried first on the next check, so with one app on screen the others rarely cost
-anything. The reader logs the result, e.g. `flavours (auto): gmaps(10)`.
+Every folder under `splimit/` with a `flavor.conf` runs. `aa_speed_limit_flavors` lists the ones
+tried first, in that order (`waze,gmaps`); the rest follow by their `priority`, then by name, so a
+flavour added later runs without changing the list. Left empty (default), all go by `priority`.
+The first flavour that reads the sign wins; a later one only gets a sign every earlier one fails
+to read. The order sets which flavour starts first; after that the reader locks on the flavour
+that reads, and tries it first for as long as it keeps reading. The lock moves to another flavour
+only when that one reads the sign twice in a row, so one stray read does not take it, and driving
+with an app listed second costs one changeover, not a detour on every check. The reader logs what is
+installed and the order, e.g. `flavours installed: gmaps(10), waze(20)` and
+`start: SCHED_IDLE, flavours gmaps,waze`, and each move of the lock, e.g.
+`flavour lock: waze/eu -> gmaps/eu`.
 
 Digit templates in the flavour folder are captured from the car's screen; they always win. A digit
 with none falls back to `seed/<digit>.pgm`, rendered in the app's font, until a captured one is
-added (see Training data). `gmaps` has captured 0, 1, 2, 3, 5, 6, 7, 8, 9 and a seed for 4. The
+added (see Training data). `gmaps` has captured 0, 1, 2, 3, 5, 6, 7, 8, 9 and a seed for 4;
+`waze` has captured 0 and 5 and seeds for the rest (Roboto Medium). The
 reader logs which is which, e.g. `10 templates (digits '012356789', seeds '4')`.
+
+### Screen density
+
+The phone draws AA at the density (`<density>`, dpi) and pixel aspect ratio (`<par>`, × 10⁴)
+of the `800x480` `<resolution>` in the AA attribute XML, so the sign's size and position follow
+them. Every flavour's numbers are measured at density 141 and par 10670, what the XMLs in
+`resources/` set. The reader scales them to the XML the unit uses: heights by density / 141,
+widths by density / 141 × 10670 / par, and positions (`anchors`, `band`) from the nearer screen
+edge. The AA app-bar check scales the same way. At 141 and 10670 nothing changes.
+
+jciAAPA loads `/etc/aap_system_attributes.xml` on units that boot `sm_WCP.conf` (WCP boards) or
+with `wireless = true`, and `/etc/aap_system_attributes_UCP.xml` otherwise; the reader picks the
+file the same way. Only the `<par>` inside the `800x480` `<resolution>` counts; without one the
+reader uses 10670, the 7" panel's ratio. An XML that cannot be read, or has no `800x480` density,
+leaves the numbers as written, with a warning in the log.
+
+The reader reads the XML once, at start. After changing it, restart jciAAPA (the phone takes the
+density when the session starts) and tell the reader to read it again:
+
+```sh
+kill -HUP $(pidof aa_splimit)
+```
+
+Only the boot-started reader reloads on `SIGHUP`. A run started by hand (`--flavor`, `--once`,
+`--raw`, `--harvest`, `--snap`) ends on it instead, as it does when its ssh session closes.
 
 ## Files
 
@@ -127,6 +158,7 @@ reader logs which is which, e.g. `10 templates (digits '012356789', seeds '4')`.
 | `mazda/build/release/libpatch-svcjcinavi.so` | `/data_persist/oem-aa-mod/` |
 | `mazda/build/tools/aa_splimit` | `/data_persist/oem-aa-mod/` (mode 0755) |
 | `resources/splimit/gmaps/` | `/data_persist/oem-aa-mod/splimit/gmaps/` |
+| `resources/splimit/waze/` | `/data_persist/oem-aa-mod/splimit/waze/` |
 | `resources/splimit/countries.bin` | `/data_persist/oem-aa-mod/splimit/` |
 | `resources/splimit/sm.conf.snippet` | pasted into the boot manifest |
 
@@ -144,10 +176,8 @@ Release builds log errors only. For a test build, add
 ```
 # false (default) = nothing runs
 aa_speed_limit = true
-# auto, or a list in the order to try, e.g. gmaps,waze
-aa_speed_limit_flavors = auto
-# optional: a flavor always tried first
-aa_speed_limit_preferred_flavor = gmaps
+# optional: flavors tried first, in this order; the other installed ones follow
+aa_speed_limit_flavors = gmaps
 # the limit goes out with the HUD guidance, so the HUD must be on
 hud = true
 # merge with the OEM nav limit (works with or without the SD card)
@@ -166,7 +196,7 @@ From the build host, over the USB-ethernet link (user `cmu`, password `jci`; `HE
 ```sh
 scp mazda/build/tools/aa_splimit mazda/build/release/libpatch-blmjciaapa.so \
     mazda/build/release/libpatch-svcjcinavi.so cmu@HEAD_UNIT_IP:/tmp/
-scp -r resources/splimit/gmaps resources/splimit/countries.bin cmu@HEAD_UNIT_IP:/tmp/
+scp -r resources/splimit/gmaps resources/splimit/waze resources/splimit/countries.bin cmu@HEAD_UNIT_IP:/tmp/
 ```
 
 On the head unit (`ssh cmu@HEAD_UNIT_IP`). The binaries may be in use, so each is copied
@@ -175,6 +205,7 @@ under a new name and renamed into place; the running copies keep working until t
 ```sh
 cd /tmp
 mkdir -p /data_persist/oem-aa-mod/splimit/gmaps
+mkdir -p /data_persist/oem-aa-mod/splimit/waze
 cp -a /tmp/aa_splimit /data_persist/oem-aa-mod/aa_splimit.new
 chmod 0755 /data_persist/oem-aa-mod/aa_splimit.new
 mv /data_persist/oem-aa-mod/aa_splimit.new /data_persist/oem-aa-mod/aa_splimit
@@ -183,6 +214,7 @@ mv /data_persist/oem-aa-mod/libpatch-blmjciaapa.so.new /data_persist/oem-aa-mod/
 cp -a /tmp/libpatch-svcjcinavi.so /data_persist/oem-aa-mod/libpatch-svcjcinavi.so.new
 mv /data_persist/oem-aa-mod/libpatch-svcjcinavi.so.new /data_persist/oem-aa-mod/libpatch-svcjcinavi.so
 cp -a /tmp/gmaps/. /data_persist/oem-aa-mod/splimit/gmaps/
+cp -a /tmp/waze/. /data_persist/oem-aa-mod/splimit/waze/
 cp -a /tmp/countries.bin /data_persist/oem-aa-mod/splimit/countries.bin.new
 mv /data_persist/oem-aa-mod/splimit/countries.bin.new /data_persist/oem-aa-mod/splimit/countries.bin
 sync
@@ -205,7 +237,9 @@ Stop it with `kill $(pidof aa_splimit)`.
 The reader logs to the running log as `aa_splimit[<pid>]`, with the usual levels. A release build
 logs errors only (e.g. no flavour installed, the overlay cannot be opened). A build with
 `EXTRA_CXXFLAGS='-DLOG_LEVEL=LOG_LEVEL_VERBOSE'` also logs, at Debug: the start and the flavours,
-each sign's templates, `LIMIT <n>` on every change, and every 5 minutes a `stats:` line with its
+each sign's templates, the AA density (`AA density 141 par 10670, from
+/etc/aap_system_attributes.xml (WCP board)`, and each sign's scaled size at any other than
+141 / 10670), `LIMIT <n>` on every change, and every 5 minutes a `stats:` line with its
 own CPU share.
 
 On the car, `aa_splimit --once` prints what it reads on the screen right now and exits; it can run
@@ -291,7 +325,7 @@ reader knows. Both need one to three dark digits on a white inside:
 Anything else (another shape, light digits on a dark sign) needs a new style in
 `mazda/tools/aa_splimit.cpp`.
 
-The steps below build a flavour (called `waze` here) from the car's own screen. Every run is
+The steps below build a flavour (called `myapp` here) from the car's own screen. Every run is
 started by hand next to the boot-started reader: with `--flavor` it sends nothing to the HUD
 and leaves the installed setup alone, even with `aa_speed_limit = false`. A verbose build logs
 what it sees (see Logs). Stop a run with Ctrl-C.
@@ -308,7 +342,11 @@ mkdir -p /tmp/snap
 It saves the full screen every 30 s, while AA is on screen, whatever the flavour reads (`gmaps`
 is only there so the reader has something to load). Switch through every layout you use: the
 full-screen map, the split screen, and the app bar at the bottom. Three or four frames are
-enough (~1.2 MB each), so stop it before `/tmp` fills up. Then, from the build host:
+enough (~1.2 MB each), so stop it before `/tmp` fills up.
+
+Capture at AA density 141 and par 10670 (see Screen density), what every `flavor.conf` is
+measured at. On a unit whose XML sets other values, set those two for the capture, restart
+jciAAPA, and put the originals back afterwards. Then, from the build host:
 
 ```sh
 scp -r cmu@HEAD_UNIT_IP:/tmp/snap .
@@ -338,7 +376,7 @@ coordinates and measure:
 
 ### 3. Write `flavor.conf`
 
-Make a folder `waze/` with a `flavor.conf`. A ring sign needs only the geometry; for the
+Make a folder `myapp/` with a `flavor.conf`. A ring sign needs only the geometry; for the
 numbers, use your own measurements, not these:
 
 ```ini
@@ -358,7 +396,7 @@ band        = 0,200,400,480
 
 | key | where | value | default |
 |---|---|---|---|
-| `priority` | before the first section | order under `aa_speed_limit_flavors = auto`; lower is tried first | 100 |
+| `priority` | before the first section | order after the flavours listed in `aa_speed_limit_flavors`; lower is tried first | 100 |
 | `[name]` | | starts a sign design; the name (up to 31 characters) is used in the logs, the harvest file names and the template subfolder. A flavour can have several, e.g. `[eu]` and `[us]` | — |
 | `[name:design]` | after `[name]` | `name` on another AA screen design (`aa2026`): only the keys that differ; see Android Auto screen designs | — |
 | `style` | section | `eu_ring` or `us_rect` (anything else makes the flavour unusable) | `eu_ring` |
@@ -394,37 +432,37 @@ mkdir -p /tmp/splimit /tmp/harvest
 From the build host:
 
 ```sh
-scp -r waze cmu@HEAD_UNIT_IP:/tmp/splimit/
+scp -r myapp cmu@HEAD_UNIT_IP:/tmp/splimit/
 ```
 
 On the head unit, then drive past as many different limits as you can:
 
 ```sh
-/data_persist/oem-aa-mod/aa_splimit --data /tmp/splimit --flavor waze --harvest /tmp/harvest
+/data_persist/oem-aa-mod/aa_splimit --data /tmp/splimit --flavor myapp --harvest /tmp/harvest
 ```
 
 `--data /tmp/splimit` keeps the trial flavour out of the installed `splimit/` folder. The
-running log of a verbose build should show `sign waze/eu: eu_ring 40x40, 2 anchors, … 0 templates`. For each sign it saves
-the sign as `NNNN_waze-eu_unk.ppm`, and its digits, cut out and scaled the way the reader
-compares them, as `NNNN_waze-eu_d<k>_x.pgm` (`k` = position from the left, `x` = not read).
+running log of a verbose build should show `sign myapp/eu: eu_ring 40x40, 2 anchors, … 0 templates`. For each sign it saves
+the sign as `NNNN_myapp-eu_unk.ppm`, and its digits, cut out and scaled the way the reader
+compares them, as `NNNN_myapp-eu_d<k>_x.pgm` (`k` = position from the left, `x` = not read).
 It saves at most one sign every 10 s, up to 100. Collect them with
 `scp -r cmu@HEAD_UNIT_IP:/tmp/harvest .`, look at each `.ppm`, and copy a clean digit
-under its name: the `5` of a 50 sign, `0003_waze-eu_d0_x.pgm`, becomes `waze/5.pgm`. More
+under its name: the `5` of a 50 sign, `0003_myapp-eu_d0_x.pgm`, becomes `myapp/5.pgm`. More
 examples of the same digit go in as `5_1.pgm`, `5_2.pgm`, … (up to 128 templates per sign
 design).
 
 Templates are 12×20 binary greyscale PGM. Brightness and contrast do not matter; the shape does.
-The reader looks first in `waze/<section>/` (e.g. `waze/eu/`, for a design whose digits differ)
-and falls back to `waze/` when that has none. A value with a digit that has no template stays
+The reader looks first in `myapp/<section>/` (e.g. `myapp/eu/`, for a design whose digits differ)
+and falls back to `myapp/` when that has none. A value with a digit that has no template stays
 unread. A digit the car has not shown yet can be stood in for by `seed/<digit>.pgm` (see
 Flavours), in the same format and framing as a harvested digit.
 
 ### 5. Check
 
-Copy the templates into `/tmp/splimit/waze/` as in step 4 and, with the sign on screen:
+Copy the templates into `/tmp/splimit/myapp/` as in step 4 and, with the sign on screen:
 
 ```sh
-/data_persist/oem-aa-mod/aa_splimit --data /tmp/splimit --flavor waze --once
+/data_persist/oem-aa-mod/aa_splimit --data /tmp/splimit --flavor myapp --once
 ```
 
 * `tick: read raw=50 digits='50' …`: read.
@@ -441,9 +479,9 @@ Copy the templates into `/tmp/splimit/waze/` as in step 4 and, with the sign on 
 
 ### 6. Install
 
-When it reads every value, copy `waze/` to `/data_persist/oem-aa-mod/splimit/waze/` as in
-Install. Under `aa_speed_limit_flavors = auto` it runs by its `priority`; with a list, add it
-(`gmaps,waze`). A debug build then keeps on collecting what it reads through a seed or fails to
+When it reads every value, copy `myapp/` to `/data_persist/oem-aa-mod/splimit/myapp/` as in
+Install. It runs by its `priority` after any flavours listed in `aa_speed_limit_flavors`; add it to
+that list only to try it earlier. A debug build then keeps on collecting what it reads through a seed or fails to
 read (see Training data). To share it, add the folder under `resources/splimit/`.
 
 ## Regenerating `countries.bin`
@@ -476,3 +514,5 @@ HUD output empty instead of re-sending the previous session's last maneuver.
   against real frames.
 * While the OEM navigation owns the GPS, the position is not updated, so the country (and unit)
   stays at the last fix taken before it started.
+* Screen density: checked at 141 / 10670 only, where nothing changes. Other densities and par
+  values are not yet checked against frames captured at them.

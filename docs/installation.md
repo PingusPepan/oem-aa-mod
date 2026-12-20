@@ -33,6 +33,7 @@ oem-aa-mod-<version>/
     wl/sm.conf.snippet                # boot entry for start-aa-ap.sh (wireless AA, USB adapter only)
     splimit/countries.bin             # -> /data_persist/oem-aa-mod/splimit/ (optional; AA speed limit)
     splimit/gmaps/                    # -> /data_persist/oem-aa-mod/splimit/gmaps/ (optional; AA speed limit)
+    splimit/waze/                     # -> /data_persist/oem-aa-mod/splimit/waze/ (optional; AA speed limit)
     splimit/sm.conf.snippet           # boot entry for aa_splimit (AA speed limit; see docs/speed_limit.md)
 ```
 
@@ -216,8 +217,7 @@ is ignored; keys are case-insensitive.
 | `aa_audio_low_latency` | `true` / `false` | `false` | Fix Android Auto guidance-audio clipping at the head, beginning, and tail of prompts — one switch for the whole audio-cutoff fix. Needs **both** the `aap_service` and `blmjciaapa` shims preloaded (see the note below). |
 | `aa_hub_override` | `true` / `false` | `true` | On a unit with the stock (non-AA) USB hub, report the AA hub as present so Android Auto shows up and stays available (at start-up and whenever the hub is re-enumerated). A unit with the AA hub is unaffected. Makes wireless AA usable without the AA hub; wired AA still needs it. The CarPlay tile may show too, and the USB diagnostics service may store a USB fault code. Read by the `blmjciaapa` shim. |
 | `aa_speed_limit` | `true` / `false` | `false` | Show the speed limit from the Android Auto screen on the HUD in place of the OEM nav limit (the OEM limit is the fallback while AA shows none); the traffic-sign camera reads it too. Advisory only (can be wrong or late). Needs `hud = true`, the `aa_splimit` reader and its data — see [speed_limit.md](speed_limit.md). |
-| `aa_speed_limit_flavors` | `auto` / list | `auto` | Which navigation apps' signs are read, in order (`auto`: every installed one, by priority; or e.g. `gmaps`). |
-| `aa_speed_limit_preferred_flavor` | name | (none) | One app tried first, whatever the order above. |
+| `aa_speed_limit_flavors` | list, e.g. `waze,gmaps` | (empty) | Navigation apps whose signs are tried first, in this order. Every other installed one follows, by priority. |
 | `wireless` | `true` / `false` | `false` | Enable wireless Android Auto. Needs extra setup on the unit — see the note below. |
 | `aa_ssid`, `aa_psk`, `aa_channel`, `aa_security`, `aa_iface`, `aa_bssid`, `aa_hidden`, `aa_tcp_ip`, `aa_tcp_port`, `aa_ap_ip` | strings / ints | see [`libpatch.conf`](../resources/libpatch.conf) | Wireless AP credentials and AA TCP endpoint. Only used when `wireless = true`. |
 

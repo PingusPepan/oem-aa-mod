@@ -84,14 +84,11 @@
 //                                      the OEM nav engine is not running, nav data as available.
 //                                      Advisory only. false: the tool exits and
 //                                      nothing changes                         (default false)
-//   aa_speed_limit_flavors = auto|<flavor>[,<flavor>...]
-//                                      which sign readers (folders under splimit/) the tool
-//                                      uses: auto = every installed one, ordered by the priority
-//                                      in its flavor.conf; a list = these, in this order. Read by
-//                                      the tool only                          (default auto)
-//   aa_speed_limit_preferred_flavor = <flavor>
-//                                      tried first whatever the order above, if installed.
-//                                      Read by the tool only                  (default none)
+//   aa_speed_limit_flavors = [<flavor>[,<flavor>...]]
+//                                      sign readers (folders under splimit/) the tool tries
+//                                      first, in this order; every other installed one
+//                                      follows, by the priority in its flavor.conf. Read by
+//                                      the tool only                 (default empty: by priority)
 //   wireless          = true|false    enable wireless Android Auto: give jciAAPA the
 //                                     "new_hw" service arg sm_WCP.conf sets, start
 //                                     wireless sessions in blmjciaapa, and inject the
@@ -351,8 +348,7 @@ struct Settings {
     bool         compass_always_on = false;
     bool         aa_hub_override   = true;      // report the AA hub when it is absent
     bool         aa_speed_limit    = false;
-    char         aa_speed_limit_flavors[128] = "auto";   // used by the aa_splimit tool
-    char         aa_speed_limit_preferred_flavor[64] = "";  // ditto
+    char         aa_speed_limit_flavors[128] = "";       // used by the aa_splimit tool
     // Wireless Android Auto.
     bool         wireless          = false;
     char         aa_ssid[64]       = "MazdaAA";
@@ -435,9 +431,6 @@ inline void apply_kv(const char *key, const char *val, void *ud)
         s.aa_speed_limit = parse_bool(val, s.aa_speed_limit);
     } else if (strcasecmp(key, "aa_speed_limit_flavors") == 0) {
         snprintf(s.aa_speed_limit_flavors, sizeof(s.aa_speed_limit_flavors), "%s", val);
-    } else if (strcasecmp(key, "aa_speed_limit_preferred_flavor") == 0) {
-        snprintf(s.aa_speed_limit_preferred_flavor, sizeof(s.aa_speed_limit_preferred_flavor),
-                 "%s", val);
     } else if (strcasecmp(key, "wireless") == 0) {
         s.wireless = parse_bool(val, s.wireless);
     } else if (strcasecmp(key, "aa_ssid") == 0) {
@@ -478,7 +471,7 @@ inline void log_effective(const char *prefix)
             "unmute_starts_playback=%s "
             "block_headunit_media_play=%s bt_pairing_bypass_all_devices=%s "
             "bt_pairing_show_device_notification=%s compass_always_on=%s "
-            "aa_hub_override=%s aa_speed_limit=%s aa_speed_limit_flavors=%s aa_speed_limit_preferred_flavor=%s "
+            "aa_hub_override=%s aa_speed_limit=%s aa_speed_limit_flavors=%s "
             "wireless=%s aa_ssid=\"%s\" aa_psk(len=%u) aa_channel=%u aa_security=%u "
             "aa_iface=%s aa_bssid=%s aa_hidden=%s aa_tcp_ip=%s aa_tcp_port=%u aa_ap_ip=%s",
          prefix,
@@ -498,8 +491,8 @@ inline void log_effective(const char *prefix)
          s.bt_pairing_show_device_notification ? "true" : "false",
          s.compass_always_on ? "true" : "false",
          s.aa_hub_override ? "true" : "false",
-         s.aa_speed_limit ? "true" : "false", s.aa_speed_limit_flavors,
-         s.aa_speed_limit_preferred_flavor[0] ? s.aa_speed_limit_preferred_flavor : "(none)",
+         s.aa_speed_limit ? "true" : "false",
+         s.aa_speed_limit_flavors[0] ? s.aa_speed_limit_flavors : "(by priority)",
          s.wireless ? "true" : "false",
          s.aa_ssid, (unsigned)strlen(s.aa_psk), s.aa_channel, s.aa_security,
          s.aa_iface, s.aa_bssid[0] ? s.aa_bssid : "(live iface MAC)",
