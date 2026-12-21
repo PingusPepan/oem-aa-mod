@@ -362,6 +362,7 @@ void svcnavi_tx_stop(void)
     }
 
     g_stop.store(true, std::memory_order_release);
+    { std::lock_guard<std::mutex> lk(g_cv_mu); }   // as seqlock_end: no lost wake-up
     g_cv.notify_all();
 
     pthread_join(g_sender_thread, nullptr);

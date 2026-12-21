@@ -7,8 +7,8 @@
 //     mph for a US or UK car, otherwise km/h;
 //   * every 15 s looks up the country at the car's GPS position; it sets the
 //     unit of the Android Auto speed limit (mph in GB, the US and the stored
-//     mph territories, km/h in the other stored countries; elsewhere the last
-//     unit is kept);
+//     mph territories, km/h in the other stored countries and in Mexico;
+//     elsewhere the last unit is kept);
 //   * while the OEM nav engine is not running, reports nav data as available
 //     with that country (on a change, and once a minute), as the OEM nav does
 //     once its map card is ready, so the traffic-sign camera uses nav input

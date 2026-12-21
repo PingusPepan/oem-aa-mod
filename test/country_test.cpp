@@ -2,7 +2,7 @@
 //
 // Host self-test for blmjciaapa/tsr/country_db.
 //
-//   make -C test country_test && test/build/country_test [resources/splimit/countries.bin]
+//   make -C test country_test && test/build/country_test [resources/speed_limit/countries.bin]
 // Without an argument the file is looked for from the repo root, then from test/.
 
 #include "tsr/country_db.h"
@@ -20,7 +20,7 @@ namespace {
 struct Case {
     const char *name;
     double lat, lon;
-    int index;      // OEM country-table index; 0 = mph territory, -1 = not stored
+    int index;      // OEM country-table index; 0 = unit only, -1 = not stored
     bool mph;
 };
 
@@ -49,6 +49,17 @@ const Case kCases[] = {
     {"San Juan (PRI)",         18.4655, -66.1057,   0, true},    // mph territory
     {"Douglas (IMN)",          54.1523,  -4.4861,   0, true},
     {"St Helier (JEY)",        49.1868,  -2.1069,   0, true},
+    {"Nassau (BHS)",           25.0443, -77.3504,   0, true},
+    {"George Town (CYM)",      19.2866, -81.3744,   0, true},
+    {"Tijuana (MEX)",          32.5149,-117.0382,   0, false},   // km/h, next to the US
+    {"San Ysidro (US border)", 32.5560,-117.0510, 236, true},
+    {"Mexico City",            19.4326, -99.1332,   0, false},
+    {"El Paso downtown",       31.7587,-106.4869, 236, true},    // ~600 m from the Rio Grande
+    {"Ciudad Juarez (MEX)",    31.6904,-106.4245,   0, false},
+    {"Brownsville downtown",   25.9017, -97.4975, 236, true},
+    {"Matamoros (MEX)",        25.8690, -97.5027,   0, false},
+    {"Belize City (BLZ)",      17.5046, -88.1962,   0, true},
+    {"Chetumal (MEX)",         18.5001, -88.2961,   0, false},
     {"Toronto",                43.6532, -79.3832,  40, false},   // CAN
     {"Tokyo",                  35.6762, 139.6503, 112, false},   // JPN
     {"Sydney",                -33.8688, 151.2093,  14, false},   // AUS
@@ -104,9 +115,9 @@ int damaged_files(const char *path)
 int main(int argc, char **argv)
 {
     const char *path = argc > 1 ? argv[1]
-                     : access("resources/splimit/countries.bin", R_OK) == 0
-                         ? "resources/splimit/countries.bin"
-                         : "../resources/splimit/countries.bin";
+                     : access("resources/speed_limit/countries.bin", R_OK) == 0
+                         ? "resources/speed_limit/countries.bin"
+                         : "../resources/speed_limit/countries.bin";
     int fail = damaged_files(path);
     if (fail) {   // a damaged file was mapped: the real one cannot be opened after it
         std::printf("failures: %d\n", fail);

@@ -19,8 +19,8 @@
 const char *country_db_open(const char *path);
 
 // Country at lon/lat (1e-5 degrees, WGS84): its index in the OEM country
-// table, 0 for a stored mph territory, or -1 if the place is not stored or no
-// border file is open. *mph is true where limits are posted in mph (false
+// table, 0 for a place stored only for its unit (the mph territories, Mexico),
+// or -1 if the place is not stored or no border file is open. *mph is true where limits are posted in mph (false
 // for -1).
 int country_db_lookup(int32_t lon_e5, int32_t lat_e5, bool *mph);
 

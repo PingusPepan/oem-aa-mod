@@ -85,7 +85,7 @@
 //                                      Advisory only. false: the tool exits and
 //                                      nothing changes                         (default false)
 //   aa_speed_limit_flavors = [<flavor>[,<flavor>...]]
-//                                      sign readers (folders under splimit/) the tool tries
+//                                      sign readers (folders under speed_limit/) the tool tries
 //                                      first, in this order; every other installed one
 //                                      follows, by the priority in its flavor.conf. Read by
 //                                      the tool only                 (default empty: by priority)

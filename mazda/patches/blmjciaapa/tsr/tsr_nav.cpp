@@ -36,7 +36,7 @@ constexpr uint8_t kFrcUnknown = 31;   // functional road class
 constexpr char kNngPath[] = "/data/navi/jci-linux_imx6_volans-release";
 
 // Country borders, next to this library.
-constexpr char kBorderFile[] = "splimit/countries.bin";
+constexpr char kBorderFile[] = "speed_limit/countries.bin";
 
 // The car's market (System tree, blm_settings-system.xml). The distance-unit
 // setting next to it is not used: it keeps its default (miles) on km/h cars.
@@ -106,7 +106,7 @@ void boot_unit()
     if (rc == 0 && reg == nullptr) rc = -1;
     if (rc == 0) rc = SETTINGS_Registry_getS16(reg, kRegistrySystem, kDestinationKey, &dest);
     if (rc != 0) {
-        LOGD("tsr: car market not readable (rc %d), km/h until the first fix", rc);
+        LOGW("tsr: car market not readable (rc %d), km/h until the first fix", rc);
         return;
     }
     const bool mph = dest == kDestNA || dest == kDestUK;

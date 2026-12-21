@@ -21,7 +21,7 @@ and a back-reference to the upstream.
              1:10m, version 5.1.2)
 * License:   public domain
 
-`resources/splimit/countries.bin` (the country lookup behind the
+`resources/speed_limit/countries.bin` (the country lookup behind the
 speed-limit unit and the traffic-sign camera's country) is generated
 from this data by `mazda/tools/mkcountries.py`; how to regenerate it is
 in [docs/speed_limit.md](docs/speed_limit.md). Made with Natural Earth.

@@ -110,7 +110,7 @@ const int    kSnapMax       = 20;      // ... at most
 
 const char kFbDev[]    = "/dev/fb1";
 const char kConfPath[] = "/data_persist/oem-aa-mod/libpatch.conf";
-const char kDataDir[]  = "/data_persist/oem-aa-mod/splimit";
+const char kDataDir[]  = "/data_persist/oem-aa-mod/speed_limit";
 const int  kRawW = 800, kRawH = 480;  // --raw frame size (the overlay's)
 
 // The AA attribute XML jciAAPA hands to the AA stack: the pure one when it
@@ -335,7 +335,7 @@ uint32_t src_rect(const Source *s, int *x0, int y0, int *w, int h, uint8_t *raw,
 
 // ---- flavours and signs -----------------------------------------------------
 //
-// A flavour is one navigation app's rendering (gmaps, waze, ...): a directory
+// A flavour is one navigation app's rendering (google_maps, waze, ...): a directory
 // <data>/<flavour>/ with flavor.conf and the app's digit templates. Its
 // flavor.conf has one [section] per sign design the app draws (e.g. [eu] the
 // round red-ring sign, [us] the black-framed rectangle); every section becomes
@@ -465,8 +465,29 @@ void load_templates(Sign *s, const char *dir) {
     s->tpl_digits |= s->seed_digits;
 }
 
+// A number from lo to hi with nothing after it ("0,7" is not 0.7).
+bool read_float(const char *val, float lo, float hi, float *out) {
+    char *end = nullptr;
+    const double v = strtod(val, &end);
+    if (end == val) return false;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end || v < lo || v > hi) return false;
+    *out = static_cast<float>(v);
+    return true;
+}
+
+// A flavor.conf value that does not parse: the flavour is not used.
+void bad_value(const Sign *s, const char *key, const char *val, bool *bad) {
+    LOGE("sign %s: cannot read %s = '%s'", s->name, key, val);
+    *bad = true;
+}
+
 bool finish_sign(Sign *s, const char *data, const char *flavour, const char *section) {
     if (s->value_step < 1) s->value_step = 1;
+    if (s->value_min < 5) {                        // the shim drops anything below 5
+        LOGW("sign %s: values from %d raised to 5", s->name, s->value_min);
+        s->value_min = 5;
+    }
     if (s->value_max > 250) s->value_max = 250;    // 0xFF is reserved on the wire
     // + 2: the window is widened to whole UYVY pixel pairs.
     if (s->box_w + kWinMargin + 2 > kMaxWin || s->box_h + kWinMargin + 2 > kMaxWin ||
@@ -474,9 +495,16 @@ bool finish_sign(Sign *s, const char *data, const char *flavour, const char *sec
         LOGE("sign %s: size %dx%d out of range", s->name, s->box_w, s->box_h);
         return false;
     }
-    if (s->digit_h < 4 || s->digit_pitch < 2 || s->value_min < 1 || s->value_min > s->value_max) {
+    if (s->digit_h < 4 || s->digit_pitch < 2 || s->value_min > s->value_max) {
         LOGE("sign %s: digit_h %d, digit_pitch %d or values %d..%d out of range", s->name,
              s->digit_h, s->digit_pitch, s->value_min, s->value_max);
+        return false;
+    }
+    // The band is measured on the 800x480 reference screen.
+    if (s->band[0] < 0 || s->band[1] < 0 || s->band[2] > kRefW || s->band[3] > kRefH ||
+        s->band[0] >= s->band[2] || s->band[1] >= s->band[3]) {
+        LOGE("sign %s: band %d,%d,%d,%d out of range", s->name, s->band[0], s->band[1], s->band[2],
+             s->band[3]);
         return false;
     }
     s->conf.box_w = s->box_w;
@@ -584,7 +612,7 @@ int load_flavour(const char *data, const char *flavour, Sign *out, int room) {
             else if (!strcmp(val, "us_rect")) s->style = STYLE_US_RECT;
             else { LOGE("sign %s: unknown style '%s'", s->name, val); bad = true; }
         } else if (!strcmp(key, "size")) {
-            sscanf(val, "%dx%d", &s->box_w, &s->box_h);
+            if (sscanf(val, "%dx%d", &s->box_w, &s->box_h) != 2) bad_value(s, key, val, &bad);
         } else if (!strcmp(key, "digit_h")) {
             s->digit_h = atoi(val);
         } else if (!strcmp(key, "digit_pitch")) {
@@ -599,20 +627,25 @@ int load_flavour(const char *data, const char *flavour, Sign *out, int room) {
                 s->nanchors++;
                 q += k;
             }
+            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+            if (*q) bad_value(s, key, val, &bad);   // a pair that does not parse, or too many
         } else if (!strcmp(key, "band")) {
-            sscanf(val, "%d,%d,%d,%d", &s->band[0], &s->band[1], &s->band[2], &s->band[3]);
+            if (sscanf(val, "%d,%d,%d,%d", &s->band[0], &s->band[1], &s->band[2], &s->band[3]) != 4)
+                bad_value(s, key, val, &bad);
         } else if (!strcmp(key, "values")) {
-            sscanf(val, "%d %d %d", &s->value_step, &s->value_min, &s->value_max);
+            if (sscanf(val, "%d %d %d", &s->value_step, &s->value_min, &s->value_max) != 3)
+                bad_value(s, key, val, &bad);
         } else if (!strcmp(key, "ncc_min")) {
-            s->ncc_min = static_cast<float>(atof(val));
+            if (!read_float(val, 0.5f, 1.0f, &s->ncc_min)) bad_value(s, key, val, &bad);
         } else if (!strcmp(key, "ncc_margin")) {
-            s->ncc_margin = static_cast<float>(atof(val));
+            if (!read_float(val, 0.0f, 0.5f, &s->ncc_margin)) bad_value(s, key, val, &bad);
         } else if (!strcmp(key, "red")) {
-            sscanf(val, "%d %d %d %d", &s->red_hue_lo, &s->red_hue_hi, &s->red_sat_min, &s->red_val_min);
+            if (sscanf(val, "%d %d %d %d", &s->red_hue_lo, &s->red_hue_hi, &s->red_sat_min, &s->red_val_min) != 4)
+                bad_value(s, key, val, &bad);
         } else if (!strcmp(key, "black")) {
-            sscanf(val, "%d %d", &s->black_val_max, &s->black_sat_max);
+            if (sscanf(val, "%d %d", &s->black_val_max, &s->black_sat_max) != 2) bad_value(s, key, val, &bad);
         } else if (!strcmp(key, "white")) {
-            sscanf(val, "%d %d", &s->white_sat_max, &s->white_val_min);
+            if (sscanf(val, "%d %d", &s->white_sat_max, &s->white_val_min) != 2) bad_value(s, key, val, &bad);
         } else {
             LOGW("sign %s: ignoring unknown key '%s'", s->name, key);
         }
@@ -641,6 +674,10 @@ struct Result {
     char    digits[kMaxDigits + 1] = {0};   // '?' where unreadable
     int     ndig    = 0;
     uint8_t patch[kMaxDigits][kDW * kDH];
+    // The digits as the first cut gives them (= patch unless a moved cut
+    // read): what an unreadable tick is compared with to tell the same sign.
+    uint8_t first_patch[kMaxDigits][kDW * kDH];
+    int     first_ndig = 0;
     // the sign window, for --harvest and the kept files
     int     wx = 0, wy = 0, ww = 0, wh = 0;
     uint8_t rgb[kMaxWin * kMaxWin * 3];
@@ -883,6 +920,102 @@ bool fit_rect(const Sign *s, int ww, int wh, int *ccx2, int *ccy2) {
     return true;
 }
 
+// A digit's columns x0..x1 and rows y0..y1 in the sign window.
+struct DigitSpan { int x0, x1, y0, y1; };
+
+// What read_digits leaves in a Result, saved while it tries another cut.
+struct DigitRead {
+    int     status, value;
+    float   conf;
+    char    digits[kMaxDigits + 1];
+    int     ndig;
+    uint8_t patch[kMaxDigits][kDW * kDH];
+};
+
+void save_read(const Result *r, DigitRead *d) {
+    d->status = r->status;
+    d->value  = r->value;
+    d->conf   = r->conf;
+    d->ndig   = r->ndig;
+    memcpy(d->digits, r->digits, sizeof d->digits);
+    memcpy(d->patch, r->patch, sizeof d->patch);
+}
+
+void load_read(const DigitRead *d, Result *r) {
+    r->status = d->status;
+    r->value  = d->value;
+    r->conf   = d->conf;
+    r->ndig   = d->ndig;
+    memcpy(r->digits, d->digits, sizeof r->digits);
+    memcpy(r->patch, d->patch, sizeof r->patch);
+}
+
+// Classify the nd digits cut out of the zone and apply the value rule.
+int classify_digits(const Sign *s, int ww, int wh, const DigitSpan *dig, int nd, Result *res) {
+    Win &W = g_win;
+    // Which digit's glyph each column belongs to (-1: the gap between two).
+    signed char owner[kMaxWin];
+    for (int x = 0; x < ww; x++) owner[x] = -1;
+    for (int k = 0; k < nd; k++)
+        for (int x = dig[k].x0; x <= dig[k].x1; x++) owner[x] = static_cast<signed char>(k);
+
+    // Sample each digit into a fixed-aspect kDW x kDH box centred on the span
+    // (box width = digit pitch at this glyph height, so a narrow '1' keeps its
+    // shape). Anything outside the zone (ring, frame, window edge) is paper,
+    // and so are the columns of the other digits: the box is wider than a
+    // narrow glyph such as '7', and the next digit can sit inside it.
+    float minsc = 2;
+    int value = 0;
+    bool all = true;
+    for (int k = 0; k < nd; k++) {
+        float cxk = (dig[k].x0 + dig[k].x1 + 1) * 0.5f;
+        float bh = static_cast<float>(dig[k].y1 - dig[k].y0 + 1);
+        float bw = s->digit_pitch * bh / s->digit_h;
+        float bx = cxk - bw * 0.5f;
+        float by = static_cast<float>(dig[k].y0);
+        uint8_t *patch = res->patch[k];
+        for (int j = 0; j < kDH; j++) {
+            float sy = by + (j + 0.5f) * bh / kDH - 0.5f;
+            int y0 = static_cast<int>(floorf(sy));
+            float fy = sy - y0;
+            for (int i = 0; i < kDW; i++) {
+                float sx = bx + (i + 0.5f) * bw / kDW - 0.5f;
+                int x0 = static_cast<int>(floorf(sx));
+                float fx = sx - x0;
+                float acc = 0;
+                for (int q = 0; q < 4; q++) {
+                    int xx = x0 + (q & 1), yy = y0 + (q >> 1);
+                    float wgt = ((q & 1) ? fx : 1 - fx) * ((q >> 1) ? fy : 1 - fy);
+                    int v = 255;
+                    if (xx >= 0 && yy >= 0 && xx < ww && yy < wh && W.zone[yy * ww + xx] &&
+                        (owner[xx] < 0 || owner[xx] == k))
+                        v = W.L[yy * ww + xx];
+                    acc += wgt * v;
+                }
+                patch[j * kDW + i] = static_cast<uint8_t>(acc + 0.5f);
+            }
+        }
+        float sc = 0;
+        int d = s->ntpl ? classify(s, patch, &sc) : -1;
+        if (!s->ntpl) sc = 0;
+        res->digits[k] = d < 0 ? '?' : static_cast<char>('0' + d);
+        if (sc < minsc) minsc = sc;
+        if (d < 0) all = false;
+        else value = value * 10 + d;
+    }
+    res->ndig = nd;
+    res->digits[nd] = 0;
+    res->conf = minsc;
+    if (!all) return ST_RING;
+    // Posted limits are multiples of the step (5): a read like 37 is a misread.
+    if ((nd > 1 && res->digits[0] == '0') || value < s->value_min || value > s->value_max ||
+        value % s->value_step != 0)
+        return ST_RING;
+    res->status = ST_READ;
+    res->value  = value;
+    return ST_READ;
+}
+
 // Read the number inside the zone: Otsu on luma, dark column spans of digit
 // height, touching glyphs split at the pitch, per-digit NCC, value rule.
 int read_digits(const Sign *s, int ww, int wh, Result *res) {
@@ -921,7 +1054,8 @@ int read_digits(const Sign *s, int ww, int wh, Result *res) {
             if (y < colmin[x]) colmin[x] = y;
             if (y > colmax[x]) colmax[x] = y;
         }
-    struct Span { int x0, x1, y0, y1; } spans[8];
+    typedef DigitSpan Span;
+    Span spans[8];
     int nsp = 0;
     for (int x = 0; x < ww && nsp < 8;) {
         if (!colcnt[x]) { x++; continue; }
@@ -967,8 +1101,7 @@ int read_digits(const Sign *s, int ww, int wh, Result *res) {
     }
     // Split touching glyphs at the digit pitch, scaled by the glyph height
     // actually seen (a 3-digit value is drawn smaller to fit).
-    Span dig[kMaxDigits + 1];
-    int nd = 0;
+    int nparts[8], cuts[8][kMaxDigits + 2], ncut = 0;
     for (int k = 0; k < nsp; k++) {
         int wdt = spans[k].x1 - spans[k].x0 + 1;
         int hgt = spans[k].y1 - spans[k].y0 + 1;
@@ -980,7 +1113,7 @@ int read_digits(const Sign *s, int ww, int wh, Result *res) {
         if (parts > kMaxDigits + 1) parts = kMaxDigits + 1;   // more is rejected below anyway
         // Each cut goes at the column with the least ink within a quarter
         // pitch of the even split: where the two glyphs only just touch.
-        int cut[kMaxDigits + 2];
+        int *cut = cuts[k];
         cut[0] = spans[k].x0;
         cut[parts] = spans[k].x1 + 1;
         for (int p = 1; p < parts; p++) {
@@ -989,80 +1122,81 @@ int read_digits(const Sign *s, int ww, int wh, Result *res) {
             for (int x = even - reach; x <= even + reach; x++)
                 if (x > cut[p - 1] && x < cut[parts] && colcnt[x] < colcnt[cut[p]]) cut[p] = x;
         }
-        for (int p = 0; p < parts; p++) {
-            if (nd > kMaxDigits) break;
-            Span d = spans[k];
-            d.x0 = cut[p];
-            d.x1 = cut[p + 1] - 1;
-            dig[nd++] = d;
-        }
+        nparts[k] = parts;
+        ncut += parts - 1;
     }
+    // The digits, with every cut moved by shift[] columns (one per cut, in
+    // order); 0 if a moved cut leaves a digit under 2 columns.
+    int shift[kMaxDigits + 2] = {0};
+    Span dig[kMaxDigits + 1];
+    auto cut_digits = [&](bool moved) -> int {
+        int nd = 0, c = 0;
+        for (int k = 0; k < nsp; k++) {
+            const int parts = nparts[k];
+            int cut[kMaxDigits + 2];
+            for (int p = 0; p <= parts; p++)
+                cut[p] = cuts[k][p] + (p > 0 && p < parts && c + p - 1 < kMaxDigits + 2 ? shift[c + p - 1] : 0);
+            c += parts - 1;
+            for (int p = 0; moved && parts > 1 && p < parts; p++)
+                if (cut[p + 1] - cut[p] < 2) return 0;
+            for (int p = 0; p < parts; p++) {
+                if (nd > kMaxDigits) break;
+                Span d = spans[k];
+                d.x0 = cut[p];
+                d.x1 = cut[p + 1] - 1;
+                // A cut glyph takes its own height, within the span's: a taller
+                // neighbour would otherwise shift and squash it in its box.
+                if (parts > 1) {
+                    int ya = wh, yb = -1;
+                    for (int x = d.x0; x <= d.x1; x++) {
+                        if (!colcnt[x]) continue;
+                        if (colmin[x] < ya) ya = colmin[x];
+                        if (colmax[x] > yb) yb = colmax[x];
+                    }
+                    if (ya < d.y0) ya = d.y0;
+                    if (yb > d.y1) yb = d.y1;
+                    if (yb >= ya) { d.y0 = ya; d.y1 = yb; }
+                }
+                dig[nd++] = d;
+            }
+        }
+        return nd;
+    };
+    const int nd = cut_digits(false);
     if (nd < 1 || nd > kMaxDigits) {
         snprintf(res->digits, sizeof res->digits, "%s", nd < 1 ? "" : "???");
         return ST_RING;
     }
+    const int st = classify_digits(s, ww, wh, dig, nd, res);
+    memcpy(res->first_patch, res->patch, sizeof res->first_patch);
+    res->first_ndig = res->ndig;
+    if (st == ST_READ || ncut == 0 || ncut > 2) return st;
 
-    // Which digit's glyph each column belongs to (-1: the gap between two).
-    signed char owner[kMaxWin];
-    for (int x = 0; x < ww; x++) owner[x] = -1;
-    for (int k = 0; k < nd; k++)
-        for (int x = dig[k].x0; x <= dig[k].x1; x++) owner[x] = static_cast<signed char>(k);
-
-    // Sample each digit into a fixed-aspect kDW x kDH box centred on the span
-    // (box width = digit pitch at this glyph height, so a narrow '1' keeps its
-    // shape). Anything outside the zone (ring, frame, window edge) is paper,
-    // and so are the columns of the other digits: the box is wider than a
-    // narrow glyph such as '7', and the next digit can sit inside it.
-    float minsc = 2;
-    int value = 0;
-    bool all = true;
-    for (int k = 0; k < nd; k++) {
-        float cxk = (dig[k].x0 + dig[k].x1 + 1) * 0.5f;
-        float bh = static_cast<float>(dig[k].y1 - dig[k].y0 + 1);
-        float bw = s->digit_pitch * bh / s->digit_h;
-        float bx = cxk - bw * 0.5f;
-        float by = static_cast<float>(dig[k].y0);
-        uint8_t *patch = res->patch[k];
-        for (int j = 0; j < kDH; j++) {
-            float sy = by + (j + 0.5f) * bh / kDH - 0.5f;
-            int y0 = static_cast<int>(floorf(sy));
-            float fy = sy - y0;
-            for (int i = 0; i < kDW; i++) {
-                float sx = bx + (i + 0.5f) * bw / kDW - 0.5f;
-                int x0 = static_cast<int>(floorf(sx));
-                float fx = sx - x0;
-                float acc = 0;
-                for (int q = 0; q < 4; q++) {
-                    int xx = x0 + (q & 1), yy = y0 + (q >> 1);
-                    float wgt = ((q & 1) ? fx : 1 - fx) * ((q >> 1) ? fy : 1 - fy);
-                    int v = 255;
-                    if (xx >= 0 && yy >= 0 && xx < ww && yy < wh && W.zone[yy * ww + xx] &&
-                        (owner[xx] < 0 || owner[xx] == k))
-                        v = W.L[yy * ww + xx];
-                    acc += wgt * v;
-                }
-                patch[j * kDW + i] = static_cast<uint8_t>(acc + 0.5f);
-            }
+    // The cut column is shared by two glyphs: whose it is depends on the pair
+    // (the end of a 4's bar, the side of a 0), and at small glyph sizes one
+    // column decides the read. When the first cut does not read, the cuts one
+    // column either way are tried, and the best-fitting read is kept. A moved
+    // cut only fills in the digits the first cut could not read: one it read
+    // must stay (one column more must never turn a 60 into an 80).
+    DigitRead first, alt;
+    save_read(res, &first);
+    bool have = false;
+    int combos = 1;
+    for (int c = 0; c < ncut; c++) combos *= 3;
+    for (int m = 1; m < combos; m++) {
+        for (int c = 0, r = m; c < ncut; c++, r /= 3) shift[c] = r % 3 == 0 ? 0 : r % 3 == 1 ? -1 : 1;
+        if (cut_digits(true) != nd) continue;
+        if (classify_digits(s, ww, wh, dig, nd, res) != ST_READ) continue;
+        bool keeps = true;
+        for (int k = 0; k < nd; k++)
+            if (first.digits[k] != '?' && first.digits[k] != res->digits[k]) keeps = false;
+        if (keeps && (!have || res->conf > alt.conf)) {
+            save_read(res, &alt);
+            have = true;
         }
-        float sc;
-        int d = s->ntpl ? classify(s, patch, &sc) : -1;
-        if (!s->ntpl) sc = 0;
-        res->digits[k] = d < 0 ? '?' : static_cast<char>('0' + d);
-        if (sc < minsc) minsc = sc;
-        if (d < 0) all = false;
-        else value = value * 10 + d;
     }
-    res->ndig = nd;
-    res->digits[nd] = 0;
-    res->conf = minsc;
-    if (!all) return ST_RING;
-    // Posted limits are multiples of the step (5): a read like 37 is a misread.
-    if ((nd > 1 && res->digits[0] == '0') || value < s->value_min || value > s->value_max ||
-        value % s->value_step != 0)
-        return ST_RING;
-    res->status = ST_READ;
-    res->value  = value;
-    return ST_READ;
+    load_read(have ? &alt : &first, res);
+    return have ? ST_READ : st;
 }
 
 // The window looked at for a sign centred at (cx, cy); false if it is not
@@ -1532,14 +1666,16 @@ bool design_present(const Source *s, int d) {
                                : aa2026_present(s, g_aa2026_ix, g_aa2026_iy);
 }
 
-// The AA screen design on the overlay, -1 if none (not AA). The design seen
-// last is checked first and the others only when it fails, so once found each
-// tick checks just the one on screen.
+// The AA screen design on the overlay, -1 if none (not AA). Always checked in
+// order, classic first: the aa2026 check also passes on a classic screen (its
+// dark rail looks like a dark floating bar), so remembering aa2026 would keep
+// it on a classic screen. On aa2026 the classic check stops after one sample
+// per screen edge, so checking it first costs almost nothing. *last is the
+// design seen last, for the log.
 int detect_design(const Source *s, int *last) {
-    if (*last >= 0 && design_present(s, *last)) return *last;
     for (int d = 0; d < DESIGN_N; d++) {
-        if (d == *last || !design_present(s, d)) continue;
-        LOGD("AA screen design: %s", kDesignName[d]);
+        if (!design_present(s, d)) continue;
+        if (d != *last) LOGD("AA screen design: %s", kDesignName[d]);
         *last = d;
         return d;
     }
@@ -1925,9 +2061,10 @@ int main(int argc, char **argv) {
     {
         char list[320];
         snprintf(list, sizeof list, "%s", flavors);
-        for (char *tok = strtok(list, ","); tok && nfl < kMaxSigns; tok = strtok(nullptr, ",")) {
+        for (char *tok = strtok(list, ","); tok; tok = strtok(nullptr, ",")) {
             while (*tok == ' ') tok++;
             trim(tok);
+            if (nfl == kMaxSigns) { LOGW("flavour %s: no room (%d signs in all), skipped", tok, kMaxSigns); continue; }
             const int n = load_flavour(data, tok, &fl[nfl], kMaxSigns - nfl);
             if (n == -2) { LOGE("flavour %s: bad flavor.conf, skipped", tok); continue; }
             if (n == -1) { LOGW("flavour %s not installed, skipped", tok); continue; }
@@ -2112,8 +2249,8 @@ int main(int argc, char **argv) {
                 if (keep.dir) keep_read(&keep, pick_fl, pick);
             }
             if (committed == raw_value) {
-                memcpy(held_patch, pick->patch, sizeof held_patch);
-                held_ndig = pick->ndig;
+                memcpy(held_patch, pick->first_patch, sizeof held_patch);
+                held_ndig = pick->first_ndig;
             }
             keep.cand_n = 0;
         } else {
@@ -2144,7 +2281,7 @@ int main(int argc, char **argv) {
                 LOGD("send: %s", ok ? "blmjciaapa receiving"
                                     : "no receiver (no AA session, or aa_speed_limit off in the shim)");
             send_ok = ok;
-            if (ok) sent_value = committed;
+            sent_value = ok ? committed : -2;   // -2: never a value, so a failed repeat is retried too
             last_send = now;
         }
 

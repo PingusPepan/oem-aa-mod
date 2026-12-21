@@ -17,9 +17,10 @@
 // mapped). GetServiceInterfaces resolution happens later in
 // oem/blmjciaapa.cpp.
 //
-// The constructor just logs that we were loaded. If we ever land in
-// a process that never calls aap_create_session, the library stays
-// inert. The process gate + fatal-signal handler are shared across
+// The constructor loads the config and starts the threads of the
+// features it turns on (speed-limit country, wireless session
+// listener); the AA hooks stay inert in a process that never calls
+// aap_create_session. The process gate + fatal-signal handler are shared across
 // patches in common/preload_guard.h.
 
 #include "log.h"

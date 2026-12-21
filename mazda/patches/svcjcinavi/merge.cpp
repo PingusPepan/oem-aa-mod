@@ -354,10 +354,15 @@ int VBS_NAVI_SetHUDDisplayMsgReq(void *conn, VbsNaviHudDisplay *disp,
         g_aa_sunit = disp->displaySpeedUnit;
         g_aa_last  = mono_sec();
 
-        if (disp->nextManeuverInfo == 0 && !g_have_aap &&
+        if (disp->nextManeuverInfo == 0 && !aap_active() &&
             libpatch_config::aa_speed_limit_enabled()) {
             // Empty AAP frame while AAP is idle: a speed-limit refresh.
-            // Re-assert the last OEM maneuver and street.
+            // Re-assert the last OEM maneuver and street. Idle includes AAP
+            // guidance that went silent past its window without the blank
+            // frame (jciAAPA restarted mid-route): that ownership is over.
+            g_have_aap     = false;
+            g_aap_syncbit  = 0;
+            g_aap_last_man = 0;
             disp->nextManeuverInfo = g_oem_man;
             disp->distanceValue    = g_oem_dist;
             disp->distanceUnit     = g_oem_dunit;

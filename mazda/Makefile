@@ -17,6 +17,7 @@
 #   make release        -> all release libs
 #   make all            -> debug + release
 #   make splimit        -> the aa_splimit speed-limit reader in build/tools/
+#   make splimit-debug  -> the same with the full log (debug archive) in build/tools/debug/
 #   make <name>         -> release lib for one patch (e.g. `make blmjciaapa`)
 #   make <name>-debug   -> debug   lib for one patch (e.g. `make blmjciaapa-debug`)
 #   make tools          -> wireless-AA helper programs in build/tools/
@@ -134,7 +135,7 @@ $(addsuffix -debug,$(PATCHES)): %-debug: $(DEBUG_DIR)/libpatch-%.so
 # shim. No D-Bus, no STL. softfp keeps its float math on the VFP while staying
 # call-compatible with the device libc. Logs like a release shim (errors
 # only); EXTRA_CXXFLAGS with -DLOG_LEVEL=LOG_LEVEL_VERBOSE gives the full log.
-# Flavour data lives in resources/splimit/.
+# Flavour data lives in resources/speed_limit/.
 SPLIMIT_BIN      := $(BUILD_DIR)/tools/aa_splimit
 SPLIMIT_CXXFLAGS := -std=c++11 --sysroot=$(SYSROOT) \
                     -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp \
@@ -155,11 +156,22 @@ $(SPLIMIT_BIN): tools/aa_splimit.cpp patches/common/aa_nav16_msg.h patches/commo
 	@mkdir -p $(@D)
 	$(CXX) $(SPLIMIT_CXXFLAGS) $< $(SPLIMIT_LDFLAGS) -o $@
 
+# The reader for the debug archive: the full log, like the debug shims, and the
+# unread signs and new digits kept under speed_limit/new/ (see docs/speed_limit.md).
+SPLIMIT_DEBUG_BIN := $(BUILD_DIR)/tools/debug/aa_splimit
+
+$(SPLIMIT_DEBUG_BIN): tools/aa_splimit.cpp patches/common/aa_nav16_msg.h patches/common/log.h \
+                      patches/common/config.h $(SPLIMIT_FLAGS)
+	@mkdir -p $(@D)
+	$(CXX) $(filter-out -DLOG_LEVEL=%,$(SPLIMIT_CXXFLAGS)) -DLOG_LEVEL=LOG_LEVEL_VERBOSE $< \
+	    $(SPLIMIT_LDFLAGS) -o $@
+
 # `make splimit`; also part of `make tools` where other helper programs exist.
 splimit: $(SPLIMIT_BIN)
-tools: splimit
+splimit-debug: $(SPLIMIT_DEBUG_BIN)
+tools: splimit splimit-debug
 
-.PHONY: splimit tools FORCE
+.PHONY: splimit splimit-debug tools FORCE
 FORCE:
 
 # Object-file pattern rules: mirror the patches/ tree under build/<cfg>/.

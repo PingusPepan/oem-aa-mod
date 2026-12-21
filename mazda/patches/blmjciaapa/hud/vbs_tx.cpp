@@ -551,6 +551,7 @@ void vbs_tx_stop(void)
     // sends the HUD clear frame and releases the D-Bus clients itself
     // on its way out (sender_teardown), so here we only signal + join.
     g_stop.store(true, std::memory_order_release);
+    { std::lock_guard<std::mutex> lk(g_cv_mu); }   // as seqlock_end: no lost wake-up
     g_cv.notify_all();
 
     pthread_join(g_sender_thread, nullptr);

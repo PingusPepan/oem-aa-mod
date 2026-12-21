@@ -3,17 +3,18 @@
 """mkcountries.py - generate the country border file read by libpatch-blmjciaapa.
 
 Stored: the countries the traffic-sign camera supports (it ignores any other
-nav country), and, as country 0 with the mph flag, the territories that post
-limits in mph, so the speed-limit unit is right there too.
+nav country), and, as country 0 with their unit, the places that only set the
+speed-limit unit: the territories that post limits in mph, and Mexico (km/h,
+next to the US, so a US car does not keep mph there).
 
 Input: Natural Earth admin-0 countries GeoJSON (public domain), e.g.
   https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_10m_admin_0_countries.geojson
 
   python3 mkcountries.py ne_10m_admin_0_countries.geojson \
-      ../../resources/splimit/countries.bin
+      ../../resources/speed_limit/countries.bin
 
 Land borders (vertices shared by two countries) are simplified to ~1 km,
-coastline to ~10 km; islands under 50 km2 (1 km2 where mph is used) are
+~100 m where the unit changes across them (mph / km/h), coastline to ~10 km; islands under 50 km2 (1 km2 where mph is used) are
 dropped (a country keeps its largest part). Points are zigzag-varint deltas in 1e-3 deg; bit 0 of each x
 delta marks the edge from that point as coastline.
 
@@ -56,15 +57,21 @@ CAMERA_COUNTRIES = [15, 16, 21, 22, 35, 56, 59, 60, 61, 70, 75, 76, 83, 86, 101,
 # The camera's speed unit: mph in GB and US, km/h elsewhere.
 MPH = {0xEB, 0xEC}
 
-# Not camera countries, but they post limits in mph (US territories, Crown
-# dependencies). Stored as country 0 with the mph flag.
-MPH_TERRITORIES = {"PRI", "VIR", "GUM", "ASM", "MNP", "IMN", "JEY", "GGY"}
+# Not camera countries, stored as country 0 for the unit only (True: mph).
+# mph: US territories, Crown dependencies, the Bahamas, the Cayman Islands, the
+# Turks and Caicos, the British Virgin Islands and Belize. km/h: Mexico, across
+# the US border (Canada is a camera country).
+UNIT_ONLY = {"PRI": True, "VIR": True, "GUM": True, "ASM": True, "MNP": True, "IMN": True,
+             "JEY": True, "GGY": True, "BHS": True, "CYM": True, "TCA": True, "VGB": True,
+             "BLZ": True, "MEX": False}
 
 # Natural Earth codes the OEM table spells differently (Lebanon, Solomon Is.).
 OEM_ALIAS = {"LBN": "LVN", "SLB": "SLM"}
 
 TOL_BORDER = 0.01       # Douglas-Peucker tolerance, land borders (~1 km; the
                         # source itself is a few hundred m off on some rivers)
+TOL_UNIT_BORDER = 0.001  # ... land borders between an mph and a km/h country (~100 m): the
+                        # unit changes there, and towns sit on them (El Paso, Brownsville)
 TOL_COAST = 0.1         # ... and coastline
 MIN_AREA_KM2 = 50       # drop smaller islands
 MIN_AREA_MPH_KM2 = 1    # ... where mph is used (keeps e.g. the Florida Keys)
@@ -122,17 +129,19 @@ def area_km2(r):
     return abs(a) / 2 * 111.32 ** 2 * math.cos(math.radians(lat))
 
 
-def simplify(ring, shared):
+def simplify(ring, shared, unit_border):
     """Simplify a closed ring: runs of shared (land-border) vertices at
-    TOL_BORDER, coast runs at TOL_COAST; run endpoints are kept. Returns
-    [(x, y, coast)] where coast tells whether the edge FROM the point is
-    coastline (both ends not shared)."""
+    TOL_BORDER (TOL_UNIT_BORDER where the unit changes), coast runs at
+    TOL_COAST; run endpoints are kept. Returns [(x, y, coast)] where coast
+    tells whether the edge FROM the point is coastline (both ends not shared)."""
     pts = ring[:-1] if ring[0] == ring[-1] else ring[:]
     n = len(pts)
-    flag = [p in shared for p in pts]
-    if all(flag) or not any(flag):
-        out = dp(pts + [pts[0]], TOL_BORDER if flag[0] else TOL_COAST)[:-1]
-        return [(x, y, not flag[0]) for x, y in out]
+    # 0 coast, 1 land border, 2 land border where the unit changes
+    flag = [2 if p in unit_border else 1 if p in shared else 0 for p in pts]
+    tol = {0: TOL_COAST, 1: TOL_BORDER, 2: TOL_UNIT_BORDER}
+    if all(f == flag[0] for f in flag):
+        out = dp(pts + [pts[0]], tol[flag[0]])[:-1]
+        return [(x, y, flag[0] == 0) for x, y in out]
     # rotate so the ring starts at a run boundary
     start = next(i for i in range(n) if flag[i] != flag[i - 1])
     pts = pts[start:] + pts[:start]
@@ -145,8 +154,8 @@ def simplify(ring, shared):
             j += 1
         # run i..j plus the next vertex (the transition) as its end point
         seg = pts[i:j + 2] if j + 1 < n else pts[i:] + [pts[0]]
-        simp = dp(seg, TOL_BORDER if flag[i] else TOL_COAST) if len(seg) > 2 else seg
-        coast = not flag[i]
+        simp = dp(seg, tol[flag[i]]) if len(seg) > 2 else seg
+        coast = flag[i] == 0
         out += [(x, y, coast) for x, y in simp[:-1]]
         i = j + 1
     return out
@@ -181,7 +190,23 @@ def main():
                 owners.setdefault((x, y), set()).add(k)
     shared = {v for v, o in owners.items() if len(o) > 1}
 
+    # The unit each stored feature sets (None: not stored), for the borders
+    # where it changes.
+    def unit_of(f):
+        p = f["properties"]
+        code = p.get("ISO_A3")
+        if not code or code == "-99":
+            code = p.get("ADM0_A3")
+        oem = index.get(OEM_ALIAS.get(code, code), 0)
+        if oem in wanted:
+            return oem in MPH
+        return UNIT_ONLY.get(code)
+    units = [unit_of(f) for f in feats]
+    unit_border = {v for v in shared
+                   if len({units[k] for k in owners[v] if units[k] is not None}) > 1}
+
     countries, rings, data = [], [], bytearray()
+    unit_found = set()
     for f in feats:
         p = f["properties"]
         code = p.get("ISO_A3")
@@ -190,8 +215,8 @@ def main():
         oem = index.get(OEM_ALIAS.get(code, code), 0)
         if oem in wanted:
             mph = oem in MPH
-        elif code in MPH_TERRITORIES:
-            oem, mph = 0, True
+        elif code in UNIT_ONLY:
+            oem, mph = 0, UNIT_ONLY[code]
         else:
             continue
         min_area = MIN_AREA_MPH_KM2 if mph else MIN_AREA_KM2
@@ -202,7 +227,7 @@ def main():
             if area_km2(r) < min_area and r is not largest:    # keep tiny states (MC)
                 continue
             q = [(int(round(x * SCALE)), int(round(y * SCALE)), c)
-                 for x, y, c in simplify([tuple(v) for v in r], shared)]
+                 for x, y, c in simplify([tuple(v) for v in r], shared, unit_border)]
             off = len(data)
             px = py = 0
             for x, y, c in q:
@@ -217,9 +242,15 @@ def main():
         countries.append((oem, 1 if mph else 0, first, len(rs),
                           min(r[1] for r in rs), min(r[2] for r in rs),
                           max(r[3] for r in rs), max(r[4] for r in rs)))
+        if oem == 0:
+            unit_found.add(code)
     missing = wanted - {c[0] for c in countries}
     if missing:
         print("ERROR: supported countries without borders:", sorted(OEM_COUNTRIES[m] for m in missing))
+        return 1
+    missing = set(UNIT_ONLY) - unit_found
+    if missing:
+        print("ERROR: unit-only places without borders:", sorted(missing))
         return 1
 
     assert max(r[0] for r in rings) < 65536 and len(rings) < 65536
