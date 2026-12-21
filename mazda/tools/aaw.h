@@ -11,6 +11,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "../patches/common/aa_tcp.h"   // aa_tcp::established
+
 namespace aaw {
 
 // Message IDs (aasdk aap_protobuf/aaw/MessageId.proto). The phone opens the

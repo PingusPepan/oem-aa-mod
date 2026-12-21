@@ -282,36 +282,17 @@ bool pb_get_ld(const uint8_t *buf, unsigned len, uint8_t tag, char *out, unsigne
 // nothing retries until the phone drops Bluetooth. Even when it works the
 // margin can be as small as ~20 ms.
 //
-// So the session is announced only once /proc/net/tcp shows an ESTABLISHED
-// (01) socket on the AA port; the listener itself is in LISTEN (0A).
+// So the session is announced only once there is an ESTABLISHED connection on
+// the AA port (aa_tcp::established).
 const int kTcpWaitMs = 10000;   // cap; normally well under 1 s
 const int kTcpPollMs = 100;
-
-bool aa_tcp_established(unsigned port)
-{
-    FILE *f = fopen("/proc/net/tcp", "r");
-    if (!f) return false;
-    char line[512];
-    bool found = false;
-    if (fgets(line, sizeof line, f)) {                 // header row
-        while (!found && fgets(line, sizeof line, f)) {
-            unsigned lport = 0, st = 0;
-            //  sl: local_addr:PORT rem_addr:PORT ST ...
-            if (sscanf(line, "%*u: %*8x:%x %*8x:%*x %x", &lport, &st) == 2 &&
-                lport == port && st == 1)
-                found = true;
-        }
-    }
-    fclose(f);
-    return found;
-}
 
 // Bounded wait. On timeout the session is announced anyway, which is no worse
 // than not waiting, but it will most likely fail.
 void wait_for_aa_tcp(unsigned port)
 {
     for (int waited = 0; waited <= kTcpWaitMs; waited += kTcpPollMs) {
-        if (aa_tcp_established(port)) {
+        if (aa_tcp::established(port)) {
             log_ts("aa-tcp: connection on port %u established after %d ms", port, waited);
             return;
         }
