@@ -19,7 +19,8 @@
 #include "hud_nav16.h"
 
 // Start/stop the receiver thread + socket. Started from
-// hud_post_aap_create_session when use_protocol_v1_6 is set, stopped from
+// hud_post_aap_create_session when use_protocol_v1_6 or aa_speed_limit is
+// set, stopped from
 // hud_pre_aap_destroy_session. Both idempotent.
 //
 // start() takes the callbacks the decoder delivers decoded 1.6 frames to: they

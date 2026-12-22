@@ -16,6 +16,8 @@
 #   make debug          -> all debug libs
 #   make release        -> all release libs
 #   make all            -> debug + release
+#   make splimit        -> the aa_splimit speed-limit reader in build/tools/
+#   make splimit-debug  -> the same with the full log (debug archive) in build/tools/debug/
 #   make <name>         -> release lib for one patch (e.g. `make blmjciaapa`)
 #   make <name>-debug   -> debug   lib for one patch (e.g. `make blmjciaapa-debug`)
 #   make tools          -> wireless-AA helper programs in build/tools/
@@ -126,6 +128,51 @@ release: $(RELEASE_LIBS)
 #   `make blmjciaapa-debug`  -> build/debug/libpatch-blmjciaapa.so
 $(PATCHES): %: $(RELEASE_DIR)/libpatch-%.so
 $(addsuffix -debug,$(PATCHES)): %-debug: $(DEBUG_DIR)/libpatch-%.so
+
+# ---------------------------------------------------------------------------
+# aa_splimit: the AA speed-limit screen reader (tools/aa_splimit.cpp ->
+# build/tools/aa_splimit), a plain executable started from sm.conf, not a
+# shim. No D-Bus, no STL. softfp keeps its float math on the VFP while staying
+# call-compatible with the device libc. Logs like a release shim (errors
+# only); EXTRA_CXXFLAGS with -DLOG_LEVEL=LOG_LEVEL_VERBOSE gives the full log.
+# Flavour data lives in resources/speed_limit/.
+SPLIMIT_BIN      := $(BUILD_DIR)/tools/aa_splimit
+SPLIMIT_CXXFLAGS := -std=c++11 --sysroot=$(SYSROOT) \
+                    -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp \
+                    -O2 -DNDEBUG -fno-exceptions -fno-rtti -Wall -Wextra \
+                    $(EXTRA_CXXFLAGS)
+SPLIMIT_LDFLAGS  := --sysroot=$(SYSROOT) -static-libstdc++ -static-libgcc -Wl,-s -lm -lrt
+
+# Rebuilt whenever the flags change, so a verbose build is never mistaken for
+# an up-to-date release one.
+SPLIMIT_FLAGS := $(BUILD_DIR)/tools/.aa_splimit.flags
+
+$(SPLIMIT_FLAGS): FORCE
+	@mkdir -p $(@D)
+	@echo '$(SPLIMIT_CXXFLAGS)' | cmp -s - $@ || echo '$(SPLIMIT_CXXFLAGS)' > $@
+
+$(SPLIMIT_BIN): tools/aa_splimit.cpp patches/common/aa_nav16_msg.h patches/common/log.h \
+                patches/common/config.h $(SPLIMIT_FLAGS)
+	@mkdir -p $(@D)
+	$(CXX) $(SPLIMIT_CXXFLAGS) $< $(SPLIMIT_LDFLAGS) -o $@
+
+# The reader for the debug archive: the full log, like the debug shims, and the
+# unread signs and new digits kept under speed_limit/new/ (see docs/speed_limit.md).
+SPLIMIT_DEBUG_BIN := $(BUILD_DIR)/tools/debug/aa_splimit
+
+$(SPLIMIT_DEBUG_BIN): tools/aa_splimit.cpp patches/common/aa_nav16_msg.h patches/common/log.h \
+                      patches/common/config.h $(SPLIMIT_FLAGS)
+	@mkdir -p $(@D)
+	$(CXX) $(filter-out -DLOG_LEVEL=%,$(SPLIMIT_CXXFLAGS)) -DLOG_LEVEL=LOG_LEVEL_VERBOSE $< \
+	    $(SPLIMIT_LDFLAGS) -o $@
+
+# `make splimit`; also part of `make tools` where other helper programs exist.
+splimit: $(SPLIMIT_BIN)
+splimit-debug: $(SPLIMIT_DEBUG_BIN)
+tools: splimit splimit-debug
+
+.PHONY: splimit splimit-debug tools FORCE
+FORCE:
 
 # Object-file pattern rules: mirror the patches/ tree under build/<cfg>/.
 #   build/release/<patch>/foo.o  <-  patches/<patch>/foo.cpp

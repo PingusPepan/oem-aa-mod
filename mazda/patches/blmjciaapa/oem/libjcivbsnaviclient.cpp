@@ -38,6 +38,9 @@ OEM_THUNK(int, VBS_NAVI_TMC_SetHUD_Display_Msg2,
           (conn, msg2, unused, cb, user), -1)
 OEM_THUNK(int, VBS_NAVI_GetHUDStatus,
           (void *conn, void *cb, void *user), (conn, cb, user), -1)
+OEM_THUNK(int, VBS_NAVI_SetTSRNavigationSignal,
+          (void *conn, VbsNaviTsrSignal *sig, uint32_t *size, void *cb, void *user),
+          (conn, sig, size, cb, user), -1)
 OEM_THUNK(int, VBS_NAVI_SetRecommLaneReq,
           (void *conn, const uint8_t *const *lanes, const uint32_t *count,
            void *cb, void *user),
