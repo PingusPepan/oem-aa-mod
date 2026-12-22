@@ -49,7 +49,8 @@ libpatch-blmjciaapa
   unreadable, keeps the value; an unreadable sign with different digits clears it at once, and it
   clears ~4 s after the sign is gone. If its own CPU share ever exceeds 1 %, it polls less often.
   It recognises AA by its app bar, which tells the screen design apart (see Android Auto screen
-  designs); the design seen last is checked first, so each tick checks only the one on screen.
+  designs); `coolwalk` is checked first on every tick, and on a `cielo` screen that check stops
+  after one sample per screen edge.
   Its sizes follow the AA screen density (see Screen density). It does nothing while the overlay
   is hidden or shows something other than AA (e.g. the backup camera). It needs no arguments
   and logs to the running log (see Logs); a release build writes no files.
@@ -90,25 +91,28 @@ Android Auto has changed its screen layout, and the app's sign moves with it:
 
 | design | how the reader recognises it |
 |---|---|
-| `classic` | the app bar on a dark strip along a screen edge (left, right or bottom) |
-| `aa2026` | the 2026 redesign: the map runs to the screen edges, the screen corners are black, and the app bar floats a few px in from an edge, white or near-black with the theme |
+| `coolwalk` | the 2023 design (and the bottom bar before it): the app bar on a dark strip along a screen edge (left, right or bottom) |
+| `cielo` | the 2026 redesign: the map runs to the screen edges, the screen corners are black, and the app bar floats a few px in from an edge, white or near-black with the theme |
 
-A sign's `[section]` describes it on the classic design. A `[section:<design>]` after it holds
+The reader checks `coolwalk` first on every frame: the `cielo` check also passes on a `coolwalk`
+screen, whose dark rail looks like a dark floating bar.
+
+A sign's `[section]` describes it on the `coolwalk` design. A `[section:<design>]` after it holds
 only what differs on that design (any key; `google_maps` needs only `anchors`); every other key, and
 the templates, are the `[section]`'s. On each design the reader looks only for that design's
-signs: its own sections, and the plain ones that have none for it. A flavour without a `:aa2026`
+signs: its own sections, and the plain ones that have none for it. A flavour without a `:cielo`
 section still works on the redesign, at its plain anchors, or found by the band search. In
 `google_maps`:
 
 ```ini
-[eu:aa2026]
+[eu:cielo]
 anchors     = 716,445 716,412 455,412 455,384
 ```
 
 | flavour | signs | status |
 |---|---|---|
 | `google_maps` | `[eu]` red ring, `[us]` black-framed rectangle with "MPH" | EU from real frames; US geometry from a real capture, digits from the EU sign |
-| `waze` | `[eu]` orange-red ring | EU geometry from real frames; no US sign or `:aa2026` section yet |
+| `waze` | `[eu]` orange-red ring | EU geometry from real frames; no US sign or `:cielo` section yet |
 
 Every folder under `speed_limit/` with a `flavor.conf` runs. `aa_speed_limit_flavors` lists the ones
 tried first, in that order (`waze,google_maps`); the rest follow by their `priority`, then by name, so a
@@ -402,7 +406,7 @@ band        = 0,200,400,480
 |---|---|---|---|
 | `priority` | before the first section | order after the flavours listed in `aa_speed_limit_flavors`; lower is tried first | 100 |
 | `[name]` | | starts a sign design; the name (up to 31 characters) is used in the logs, the harvest file names and the template subfolder. A flavour can have several, e.g. `[eu]` and `[us]` | — |
-| `[name:design]` | after `[name]` | `name` on another AA screen design (`aa2026`): only the keys that differ; see Android Auto screen designs | — |
+| `[name:design]` | after `[name]` | `name` on another AA screen design (`cielo`): only the keys that differ; see Android Auto screen designs | — |
 | `style` | section | `eu_ring` or `us_rect` (anything else makes the flavour unusable) | `eu_ring` |
 | `size` | section | outer ring / frame `W`x`H`, px; 8 to 114 | `34x37` |
 | `digit_h` | section | digit height, px; at least 4 | 16 |
@@ -516,7 +520,7 @@ HUD output empty instead of re-sending the previous session's last maneuver.
 * The US sign is read with the EU sign's digits until real US frames are harvested.
 * 4 reads from a seed until the car shows it.
 * Bottom-bar layouts are found by search only, until there are frames to take anchors from.
-* `aa2026`: recognised and read from full-screen map and split-screen frames with the app bar on
+* `cielo`: recognised and read from full-screen map and split-screen frames with the app bar on
   the left; the app bar on the right or at the bottom is checked the same way, but not yet
   against real frames.
 * While the OEM navigation owns the GPS, the position is not updated, so the country (and unit)

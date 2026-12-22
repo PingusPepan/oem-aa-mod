@@ -98,11 +98,11 @@ const int    kHoldMs        = 15000;   // sign shown but unreadable this long cl
 const int    kRepeatMs      = AA_SPLIMIT_REPEAT_S * 1000;   // the limit is re-sent this often
 const int    kStatsMs       = 300000;  // CPU statistics this often (debug log)
 const int    kGateInset     = 4;       // app-bar strip sampled this far from the edge
-const int    kAa2026Inset   = 10;      // ... the aa2026 floating app bar, this far
-const int    kAa2026CornerPx = 1;      // aa2026: masked screen corner sampled this far in
-const int    kAa2026DarkMax = 50;      // aa2026 app bar / corner luma: dark at or below
-const int    kAa2026LightMin = 215;    // ... light at or above, with neutral chroma:
-const int    kAa2026Chroma  = 10;      // |U - 128| and |V - 128| at most
+const int    kCieloInset    = 10;      // ... the cielo floating app bar, this far
+const int    kCieloCornerPx = 1;       // cielo: masked screen corner sampled this far in
+const int    kCieloDarkMax  = 50;      // cielo app bar / corner luma: dark at or below
+const int    kCieloLightMin = 215;     // ... light at or above, with neutral chroma:
+const int    kCieloChroma   = 10;      // |U - 128| and |V - 128| at most
 const int    kHarvestMax    = 100;     // --harvest: signs saved at most
 const int    kHarvestGapMs  = 10000;   // ... unreadable ones at most this often
 const int    kSnapEveryMs   = 30000;   // --snap: a frame this often
@@ -343,7 +343,7 @@ uint32_t src_rect(const Source *s, int *x0, int y0, int *w, int h, uint8_t *raw,
 // any, else the flavour's own <flavour>/ (same font for all its signs).
 //
 // Android Auto screen designs: where the app draws its sign can differ between
-// them. A [section] holds the sign on the classic design; [section:<design>]
+// them. A [section] holds the sign on the coolwalk design; [section:<design>]
 // (after it) holds only what differs on that design, everything else and the
 // templates are its [section]'s. On each design the reader looks only for the
 // signs of that design: its own sections, and the plain ones that have none
@@ -351,16 +351,17 @@ uint32_t src_rect(const Source *s, int *x0, int y0, int *w, int h, uint8_t *raw,
 
 enum Style { STYLE_EU_RING = 1, STYLE_US_RECT = 2 };
 
-// classic: the app bar on a dark strip along a screen edge. aa2026: the 2026
-// redesign, the map to the screen edges and the app bar floating over it.
-enum Design { DESIGN_CLASSIC = 0, DESIGN_AA2026 = 1, DESIGN_N };
-const char *const kDesignName[DESIGN_N] = {"classic", "aa2026"};
+// coolwalk: the app bar on a dark strip along a screen edge (the 2023 design,
+// and the bottom bar before it). cielo: the 2026 redesign, the map to the
+// screen edges and the app bar floating over it.
+enum Design { DESIGN_COOLWALK = 0, DESIGN_CIELO = 1, DESIGN_N };
+const char *const kDesignName[DESIGN_N] = {"coolwalk", "cielo"};
 
 struct Tpl { int digit; float vec[kDW * kDH]; };
 
 struct Sign {
     char  name[48]   = {0};        // "<flavour>/<section>[:<design>]"
-    int   design     = DESIGN_CLASSIC;   // the AA design this sign is for
+    int   design     = DESIGN_COOLWALK;   // the AA design this sign is for
     unsigned designs = 0;          // a plain section: designs with their own section
     bool  owns_tpl   = false;      // a design section shares its section's templates
     int   style      = STYLE_EU_RING;
@@ -513,7 +514,7 @@ bool finish_sign(Sign *s, const char *data, const char *flavour, const char *sec
     s->conf.digit_pitch = s->digit_pitch;
     memcpy(s->conf.anchors, s->anchors, sizeof s->conf.anchors);
     memcpy(s->conf.band, s->band, sizeof s->conf.band);
-    if (s->design == DESIGN_CLASSIC) {   // a design section has its section's
+    if (s->design == DESIGN_COOLWALK) {   // a design section has its section's
         s->tpl = static_cast<Tpl *>(calloc(kMaxTpl, sizeof(Tpl)));
         if (!s->tpl) return false;
         s->owns_tpl = true;
@@ -574,10 +575,10 @@ int load_flavour(const char *data, const char *flavour, Sign *out, int room) {
                 snprintf(base, sizeof base, "%s/%s", flavour, section);
                 Sign *b = nullptr;
                 for (int i = 0; i < n && !b; i++)
-                    if (out[i].design == DESIGN_CLASSIC && !strcmp(out[i].name, base)) b = &out[i];
-                if (d == DESIGN_CLASSIC || d == DESIGN_N || !b || (b->designs & (1u << d))) {
+                    if (out[i].design == DESIGN_COOLWALK && !strcmp(out[i].name, base)) b = &out[i];
+                if (d == DESIGN_COOLWALK || d == DESIGN_N || !b || (b->designs & (1u << d))) {
                     LOGE("flavour %s: [%s:%s]: %s", flavour, section, colon + 1,
-                         d == DESIGN_CLASSIC || d == DESIGN_N ? "no such AA screen design"
+                         d == DESIGN_COOLWALK || d == DESIGN_N ? "no such AA screen design"
                          : !b ? "no [section] before it" : "given twice");
                     bad = true;
                     break;
@@ -1440,7 +1441,7 @@ int band_search(const Source *src, const Sign *fl, int cand[][2]) {
 }
 
 // AA draws its app bar on a near-black strip along one screen edge: left or
-// right (rail) or bottom: the classic design (aa2026: see aa2026_present).
+// right (rail) or bottom: the coolwalk design (cielo: see cielo_present).
 // Anything else on the overlay (backup camera) has no such strip. Samples the
 // middle half of each strip, `ix` px in from the side edges, `iy` from the bottom.
 bool aa_chrome_present(const Source *s, int ix, int iy) {
@@ -1464,45 +1465,45 @@ inline void src_uv(const Source *s, int x, int y, int *u, int *v) {
     *v = p[2];
 }
 
-// One sample of the aa2026 floating app bar: near-black (dark theme) or
+// One sample of the cielo floating app bar: near-black (dark theme) or
 // neutral near-white (light theme). 0 = neither, 1 = dark, 2 = light.
-inline int aa2026_bar_class(const Source *s, int x, int y) {
+inline int cielo_bar_class(const Source *s, int x, int y) {
     const int l = src_y(s, x, y);
-    if (l <= kAa2026DarkMax) return 1;
-    if (l < kAa2026LightMin) return 0;
+    if (l <= kCieloDarkMax) return 1;
+    if (l < kCieloLightMin) return 0;
     int u, v;
     src_uv(s, x, y, &u, &v);
-    return u - 128 <= kAa2026Chroma && 128 - u <= kAa2026Chroma && v - 128 <= kAa2026Chroma &&
-           128 - v <= kAa2026Chroma ? 2 : 0;
+    return u - 128 <= kCieloChroma && 128 - u <= kCieloChroma && v - 128 <= kCieloChroma &&
+           128 - v <= kCieloChroma ? 2 : 0;
 }
 
-// The floating app bar along one strip, sampled like the classic strip
+// The floating app bar along one strip, sampled like the coolwalk strip
 // (middle half, 8 samples): all but at most one dark, or all but at most one
 // light (the selected-app marker can sit next to it). Stops at the second
 // miss of both.
-bool aa2026_bar_strip(const Source *s, bool vertical, int at) {
+bool cielo_bar_strip(const Source *s, bool vertical, int at) {
     const int from = vertical ? s->h / 4 : s->w / 4, to = vertical ? s->h * 3 / 4 : s->w * 3 / 4;
     const int step = vertical ? s->h / 16 : s->w / 16;
     int miss_dark = 0, miss_light = 0;
     for (int p = from; p < to && (miss_dark <= 1 || miss_light <= 1); p += step) {
-        const int c = vertical ? aa2026_bar_class(s, at, p) : aa2026_bar_class(s, p, s->h - 1 - at);
+        const int c = vertical ? cielo_bar_class(s, at, p) : cielo_bar_class(s, p, s->h - 1 - at);
         miss_dark += c != 1;
         miss_light += c != 2;
     }
     return miss_dark <= 1 || miss_light <= 1;
 }
 
-// The aa2026 design: the map runs to the screen edges, the screen corners are
+// The cielo design: the map runs to the screen edges, the screen corners are
 // masked black, and the app bar floats a few px in from one edge (left or
 // right, or bottom), white or near-black with the theme. The camera and other
 // overlay content have neither.
-bool aa2026_present(const Source *s, int ix, int iy) {
-    const int c = kAa2026CornerPx;
-    if (src_y(s, c, c) > kAa2026DarkMax || src_y(s, s->w - 1 - c, c) > kAa2026DarkMax ||
-        src_y(s, c, s->h - 1 - c) > kAa2026DarkMax || src_y(s, s->w - 1 - c, s->h - 1 - c) > kAa2026DarkMax)
+bool cielo_present(const Source *s, int ix, int iy) {
+    const int c = kCieloCornerPx;
+    if (src_y(s, c, c) > kCieloDarkMax || src_y(s, s->w - 1 - c, c) > kCieloDarkMax ||
+        src_y(s, c, s->h - 1 - c) > kCieloDarkMax || src_y(s, s->w - 1 - c, s->h - 1 - c) > kCieloDarkMax)
         return false;
-    return aa2026_bar_strip(s, true, ix) || aa2026_bar_strip(s, true, s->w - 1 - ix) ||
-           aa2026_bar_strip(s, false, iy);
+    return cielo_bar_strip(s, true, ix) || cielo_bar_strip(s, true, s->w - 1 - ix) ||
+           cielo_bar_strip(s, false, iy);
 }
 
 // ---- AA density -------------------------------------------------------------
@@ -1521,10 +1522,10 @@ struct Video {
     const char *why = "";          // why that XML
 };
 
-// App-bar gate sample insets (aa_chrome_present, aa2026_present) at the
+// App-bar gate sample insets (aa_chrome_present, cielo_present) at the
 // density in use.
 int g_gate_ix = kGateInset, g_gate_iy = kGateInset;
-int g_aa2026_ix = kAa2026Inset, g_aa2026_iy = kAa2026Inset;
+int g_cielo_ix = kCieloInset, g_cielo_iy = kCieloInset;
 
 // A board-type input: 0 or 1, -1 if unreadable or anything else.
 int read_gpio(const char *path) {
@@ -1657,19 +1658,19 @@ void apply_video(Sign *fl, int nfl, const Video &v) {
     for (int i = 0; i < nfl; i++) scale_sign(&fl[i], v, sx, sy);
     g_gate_ix = iround(kGateInset * sx) > 0 ? iround(kGateInset * sx) : 1;
     g_gate_iy = iround(kGateInset * sy) > 0 ? iround(kGateInset * sy) : 1;
-    g_aa2026_ix = iround(kAa2026Inset * sx) > 0 ? iround(kAa2026Inset * sx) : 1;
-    g_aa2026_iy = iround(kAa2026Inset * sy) > 0 ? iround(kAa2026Inset * sy) : 1;
+    g_cielo_ix = iround(kCieloInset * sx) > 0 ? iround(kCieloInset * sx) : 1;
+    g_cielo_iy = iround(kCieloInset * sy) > 0 ? iround(kCieloInset * sy) : 1;
 }
 
 bool design_present(const Source *s, int d) {
-    return d == DESIGN_CLASSIC ? aa_chrome_present(s, g_gate_ix, g_gate_iy)
-                               : aa2026_present(s, g_aa2026_ix, g_aa2026_iy);
+    return d == DESIGN_COOLWALK ? aa_chrome_present(s, g_gate_ix, g_gate_iy)
+                               : cielo_present(s, g_cielo_ix, g_cielo_iy);
 }
 
 // The AA screen design on the overlay, -1 if none (not AA). Always checked in
-// order, classic first: the aa2026 check also passes on a classic screen (its
-// dark rail looks like a dark floating bar), so remembering aa2026 would keep
-// it on a classic screen. On aa2026 the classic check stops after one sample
+// order, coolwalk first: the cielo check also passes on a coolwalk screen (its
+// dark rail looks like a dark floating bar), so remembering cielo would keep
+// it on a coolwalk screen. On cielo the coolwalk check stops after one sample
 // per screen edge, so checking it first costs almost nothing. *last is the
 // design seen last, for the log.
 int detect_design(const Source *s, int *last) {
@@ -1685,7 +1686,7 @@ int detect_design(const Source *s, int *last) {
 // Whether sign s is looked for on AA screen design d: a [section:<design>]
 // on its design only; a plain [section] on any design it has none for.
 inline bool sign_for_design(const Sign *s, int d) {
-    return s->design == DESIGN_CLASSIC ? !(s->designs & (1u << d)) : s->design == d;
+    return s->design == DESIGN_COOLWALK ? !(s->designs & (1u << d)) : s->design == d;
 }
 
 // ---- output helpers -------------------------------------------------------
