@@ -50,7 +50,7 @@ Refer the Configuration Parameters in the Appendix section of API documentation 
             <resolution>
                 <value>800x480</value>
                 <density>141</density>
-                 <real_density>141</real_density>
+                <real_density>141</real_density>
                 <par>10670</par>
                 <fps>60</fps>
                 <decoder_additional_depth>3</decoder_additional_depth>
