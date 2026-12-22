@@ -24,12 +24,16 @@ oem-aa-mod-<version>/
   libpatch-aap_service.so             # -> /data_persist/oem-aa-mod/ (optional; protocol v1.6)
   aaw_listend, aaw_handler            # -> /data_persist/oem-aa-mod/ (optional; wireless AA, mode 0755)
   resources/
-    aap_system_attributes.xml         # -> /etc/
-    aap_system_attributes_UCP.xml     # -> /etc/
-    libpatch.conf                     # -> /data_persist/oem-aa-mod/ (optional; runtime config)
-    wl/start-aa-ap.sh                 # -> /data_persist/wl/ (optional; wireless AA AP, both setups)
-    wl/reset-aa-dongle.sh             # -> /data_persist/wl/ (optional; wireless AA USB adapter recovery)
-    wl/sm.conf.snippet                # boot entry for start-aa-ap.sh (wireless AA, USB adapter only)
+    aap_system_attributes.xml           # -> /etc/ (full patched copy)
+    aap_system_attributes.xml.patch     # unified patch for stock /etc/aap_system_attributes.xml
+    aap_system_attributes_UCP.xml       # -> /etc/ (full patched copy)
+    aap_system_attributes_UCP.xml.patch # unified patch for stock /etc/aap_system_attributes_UCP.xml
+    BdsConfiguration.xml                # -> /jci/bds/ (optional; wireless AA)
+    BdsConfiguration.xml.patch          # unified patch for stock /jci/bds/BdsConfiguration.xml
+    libpatch.conf                       # -> /data_persist/oem-aa-mod/ (optional; runtime config)
+    wl/start-aa-ap.sh                   # -> /data_persist/wl/ (optional; wireless AA AP, both setups)
+    wl/reset-aa-dongle.sh               # -> /data_persist/wl/ (optional; wireless AA USB adapter recovery)
+    wl/sm.conf.snippet                  # boot entry for start-aa-ap.sh (wireless AA, USB adapter only)
 ```
 
 These shims are per-service `LD_PRELOAD` libraries, each scoped to the
@@ -154,12 +158,24 @@ reason to preload it where it does nothing.
 
 `blmjciaapa.so` reads its one-time configuration from
 `/etc/aap_system_attributes.xml` and `/etc/aap_system_attributes_UCP.xml`
-at startup. The patched copies live in [resources/](../resources/) — back
-up the originals and overwrite:
+at startup. Back up the originals, then either apply the unified patches
+[`resources/aap_system_attributes.xml.patch`](../resources/aap_system_attributes.xml.patch)
+and
+[`resources/aap_system_attributes_UCP.xml.patch`](../resources/aap_system_attributes_UCP.xml.patch)
+to your stock files (recommended, as it preserves any region-specific
+differences in the stock XMLs):
 
 ```sh
 cp /etc/aap_system_attributes.xml          /etc/aap_system_attributes.xml.orig
 cp /etc/aap_system_attributes_UCP.xml      /etc/aap_system_attributes_UCP.xml.orig
+patch /etc/aap_system_attributes.xml     < /mnt/sdb1/aap_system_attributes.xml.patch
+patch /etc/aap_system_attributes_UCP.xml < /mnt/sdb1/aap_system_attributes_UCP.xml.patch
+sync
+```
+
+…or overwrite them with the pre-patched copies from [resources/](../resources/):
+
+```sh
 cp /mnt/sdb1/aap_system_attributes.xml     /etc/aap_system_attributes.xml
 cp /mnt/sdb1/aap_system_attributes_UCP.xml /etc/aap_system_attributes_UCP.xml
 sync
@@ -379,7 +395,9 @@ the street, so it is safe to enable everywhere if preferred.
     `AAW_RESET=`. Without the script, `aaw_listend` logs that recovery is disabled.
   - **The Bluetooth service record.** Apply
     [`resources/BdsConfiguration.xml.patch`](../resources/BdsConfiguration.xml.patch)
-    to the stock `/jci/bds/BdsConfiguration.xml` (the patched file is
+    to the stock `/jci/bds/BdsConfiguration.xml`
+    (`patch /jci/bds/BdsConfiguration.xml < BdsConfiguration.xml.patch`; the
+    pre-patched file is
     [`resources/BdsConfiguration.xml`](../resources/BdsConfiguration.xml)), so the
     phone offers wireless Android Auto over Bluetooth.
 
