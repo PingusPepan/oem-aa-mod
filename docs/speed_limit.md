@@ -258,6 +258,13 @@ tick: read raw=50 digits='50' conf=1.00 at=(710,445) 1.02 ms
 
 `aa_splimit -h` lists the other options (`--harvest`, `--snap`, see Training data).
 
+Without `--conf` or `--data`, the reader first looks next to its own binary: a `libpatch.conf`
+there is used instead of `/data_persist/oem-aa-mod/libpatch.conf`, and a `speed_limit/` folder
+there instead of `/data_persist/oem-aa-mod/speed_limit/`, each on its own. A copy run from
+another folder (say `/tmp/test/aa_splimit` with its own `libpatch.conf` and `speed_limit/`) needs
+no options that way. The installed reader is already next to both, so nothing changes for it.
+The debug build logs the paths taken: `conf …, data …`.
+
 ## Test
 
 ### 1. Nav SD card out — Android Auto only

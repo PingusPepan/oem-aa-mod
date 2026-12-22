@@ -1960,11 +1960,35 @@ bool send_limit(int limit) {
                   alen) == static_cast<ssize_t>(sizeof buf);
 }
 
+// The folder the running binary is in, without the trailing '/' ("" for /).
+// False if /proc/self/exe cannot be read or the path does not fit.
+bool exe_dir(char *out, size_t sz) {
+    char buf[512];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0 || n >= static_cast<ssize_t>(sizeof buf - 1)) return false;
+    buf[n] = '\0';
+    char *slash = strrchr(buf, '/');
+    if (!slash) return false;
+    *slash = '\0';
+    return snprintf(out, sz, "%s", buf) < static_cast<int>(sz);
+}
+
+// <dir>/<name> in out if it exists and is a directory (want_dir) or a
+// regular file (!want_dir).
+bool local_path(const char *dir, const char *name, bool want_dir, char *out, size_t sz) {
+    if (snprintf(out, sz, "%s/%s", dir, name) >= static_cast<int>(sz)) return false;
+    struct stat st;
+    if (stat(out, &st) != 0) return false;
+    return want_dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
+}
+
 void usage() {
     fprintf(stderr,
         "aa_splimit - read the Android Auto speed limit off the screen\n"
         "With no options it runs as installed: settings from libpatch.conf, flavours\n"
         "from %s.\n"
+        "A libpatch.conf or speed_limit/ folder next to the binary is used before the\n"
+        "defaults below, each on its own (for a copy run from another folder).\n"
         "--flavor, --once and --raw also run with aa_speed_limit = false.\n"
         "  --conf FILE     libpatch.conf to read (default %s)\n"
         "  --data DIR      flavour directory (default %s)\n"
@@ -1993,7 +2017,7 @@ void log_line(char level, const char *fmt, ...) {
 }  // namespace
 
 int main(int argc, char **argv) {
-    const char *conf_path = kConfPath, *data = kDataDir, *flavor_arg = nullptr;
+    const char *conf_path = nullptr, *data = nullptr, *flavor_arg = nullptr;
     const char *raw = nullptr, *harvest = nullptr, *snapdir = nullptr, *xml = nullptr;
     bool once = false;
     // Unknown options are ignored, never fatal: a stale manifest entry must
@@ -2029,6 +2053,22 @@ int main(int argc, char **argv) {
     signal(SIGHUP, diag || harvest || snapdir ? SIG_DFL : on_hup);
     openlog("aa_splimit", LOG_PID | (once ? LOG_PERROR : 0), LOG_USER);
     for (int k = 0; k < n_ignored; k++) LOGW("ignoring unknown option '%s' (see aa_splimit -h)", ignored[k]);
+
+    // Without --conf / --data, a libpatch.conf and a speed_limit/ folder next
+    // to the binary come first, each on its own, so a copy run from another
+    // folder uses its own files. Installed, they are the default paths anyway.
+    {
+        static char local_conf[256], local_data[256];   // longer: the defaults
+        char dir[256];
+        const bool have_dir = (!conf_path || !data) && exe_dir(dir, sizeof dir);
+        if (!conf_path)
+            conf_path = have_dir && local_path(dir, "libpatch.conf", false, local_conf, sizeof local_conf)
+                      ? local_conf : kConfPath;
+        if (!data)
+            data = have_dir && local_path(dir, "speed_limit", true, local_data, sizeof local_data)
+                 ? local_data : kDataDir;
+        LOGD("conf %s, data %s", conf_path, data);
+    }
 
     Conf conf;
     read_conf(conf_path, &conf);
