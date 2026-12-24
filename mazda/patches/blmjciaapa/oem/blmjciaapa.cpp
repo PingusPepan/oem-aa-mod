@@ -9,6 +9,10 @@
 // An unresolved target (blmjciaapa.so not mapped — i.e. not the
 // {L_jciAAPA} PID) degrades to a benign failure value.
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #define LOG_TAG "BLMJCIAAPA"
 #include "../log.h"
 
@@ -74,6 +78,7 @@ constexpr uintptr_t AapConnectionManager_StopDeviceNotRespondingTimer = 0x000779
 //     +0x04, copied by StoreDeviceInfo; the handle passed to
 //     eDevMgrGetDeviceSettings). Set at cable-in even when the OEM's
 //     session start is refused; cleared again by DeactivateAapSession.
+constexpr uintptr_t AapConnectionManager_DialogState  = 0x3c;  // int     0=none 1=StopForSetup 2=FirstDialog 3=NoVideoSinkSetup
 constexpr uintptr_t AapConnectionManager_DevHandle    = 0x48;  // u32     DevMgr device handle
 constexpr uintptr_t AapConnectionManager_DevName      = 0x54;  // char[]  USB device name
 constexpr uintptr_t AapConnectionManager_SessionState = 0xdc;  // int     0=IDLE 1=STARTING 2=CONNECTED 3=ACTIVATED 4=DISCONNECTING
@@ -106,12 +111,31 @@ constexpr uintptr_t Bluetooth_PairedDevHandles = 0x000faad4;
 uintptr_t blm_base()
 {
 	static uintptr_t base = 0;
-	if (base == 0) {
+	static bool checked_mismatch = false;
+	if (base == 0 && !checked_mismatch) {
 		void *handle = dlopen("/jci/aapa/blmjciaapa.so",
 		                      RTLD_NOW | RTLD_NOLOAD);
 		void *sym = handle ? dlsym(handle, "GetServiceInterfaces")
 		                   : nullptr;
+		if (handle) dlclose(handle);
 		if (sym) {
+			Dl_info dli;
+			if (dladdr(sym, &dli) != 0 && dli.dli_fbase != nullptr) {
+				uintptr_t actual_off = reinterpret_cast<uintptr_t>(sym)
+				                     - reinterpret_cast<uintptr_t>(dli.dli_fbase);
+				if (actual_off != off::GetServiceInterfaces) {
+					checked_mismatch = true;
+					LOGE("oem: blmjciaapa.so anchor offset mismatch "
+					     "(got 0x%lx, expected 0x%lx) — disabling offset thunks",
+					     static_cast<unsigned long>(actual_off),
+					     static_cast<unsigned long>(off::GetServiceInterfaces));
+					return 0;
+				}
+			} else {
+				checked_mismatch = true;
+				LOGE("oem: dladdr(GetServiceInterfaces) failed — disabling offset thunks");
+				return 0;
+			}
 			base = reinterpret_cast<uintptr_t>(sym)
 			       - off::GetServiceInterfaces;
 		} else {
@@ -208,6 +232,8 @@ BLM_FIELD_PTR(char, AapConnectionManager_dev_name,
               off::AapConnectionManager_DevName)
 BLM_FIELD(int, AapConnectionManager_session_state,
           off::AapConnectionManager_SessionState, -1)
+BLM_FIELD(int, AapConnectionManager_dialog_state,
+          off::AapConnectionManager_DialogState, -1)
 BLM_FIELD(unsigned, AapConnectionManager_dev_handle,
           off::AapConnectionManager_DevHandle, 0u)
 

@@ -59,12 +59,13 @@ DBUSXX_LDFLAGS := --sysroot=$(SYSROOT) -static-libstdc++ \
 # failed assertion so CI can gate on it.
 HOST_CXX      := g++
 HUD_DIR       := ../mazda/patches/blmjciaapa/hud
+BT_INC        := -I../mazda/patches/blmjciaapa -I../mazda/patches/blmjciaapa/bt16pair -I../mazda/patches/blmjciaapa/oem
 # -I../mazda/patches: hud_nav16.cpp includes "common/aa_nav16_msg.h" (the
 # AA_NAV16_MSG_* msgId contract), same include root as the mazda build.
 HOST_CXXFLAGS := -std=gnu++11 -O2 -Wall -Wextra -I$(HUD_DIR) -I../mazda/patches
 
 BUILD := build
-TOOLS := gsi_test lane_test nav16_test config_test merge_syncbit_test ap_spawn_test
+TOOLS := gsi_test lane_test nav16_test config_test merge_syncbit_test ap_spawn_test bt16pair_test
 BINS  := $(addprefix $(BUILD)/,$(TOOLS))
 
 .PHONY: all clean $(TOOLS)
@@ -94,6 +95,10 @@ $(BUILD)/merge_syncbit_test: merge_syncbit_test.cpp | $(BUILD)
 # ap_spawn_test is a HOST binary exercising common/ap_spawn.h (built-in radio AP start).
 $(BUILD)/ap_spawn_test: ap_spawn_test.cpp ../mazda/patches/common/ap_spawn.h | $(BUILD)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
+
+# bt16pair_test is a HOST binary exercising the event-driven GAL 1.6 BT state machine.
+$(BUILD)/bt16pair_test: bt16pair_test.cpp ../mazda/patches/blmjciaapa/bt16pair/bt16pair.cpp ../mazda/patches/blmjciaapa/oem/libdbus.cpp | $(BUILD)
+	$(HOST_CXX) -std=gnu++11 -O2 -Wall -Wextra -I../mazda/patches $(BT_INC) bt16pair_test.cpp ../mazda/patches/blmjciaapa/oem/libdbus.cpp -ldl -lpthread -o $@
 
 # Convenience: `make gsi_test` builds build/gsi_test.
 $(TOOLS): %: $(BUILD)/%
