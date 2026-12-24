@@ -65,7 +65,7 @@ BT_INC        := -I../mazda/patches/blmjciaapa -I../mazda/patches/blmjciaapa/bt1
 HOST_CXXFLAGS := -std=gnu++11 -O2 -Wall -Wextra -I$(HUD_DIR) -I../mazda/patches
 
 BUILD := build
-TOOLS := gsi_test lane_test nav16_test config_test merge_syncbit_test ap_spawn_test bt16pair_test
+TOOLS := gsi_test lane_test nav16_test config_test merge_syncbit_test ap_spawn_test bt16pair_test merge_test
 BINS  := $(addprefix $(BUILD)/,$(TOOLS))
 
 .PHONY: all clean $(TOOLS)
@@ -89,8 +89,8 @@ $(BUILD)/config_test: config_test.cpp | $(BUILD)
 
 # merge_syncbit_test includes the svcjcinavi merge implementation and exercises
 # its HUD hooks using mock downstream setters.
-$(BUILD)/merge_syncbit_test: merge_syncbit_test.cpp | $(BUILD)
-	$(HOST_CXX) $(HOST_CXXFLAGS) $< -ldl -o $@
+$(BUILD)/merge_syncbit_test: merge_syncbit_test.cpp ../mazda/patches/svcjcinavi/merge.cpp | $(BUILD)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $< -ldl -lpthread -lrt -o $@
 
 # ap_spawn_test is a HOST binary exercising common/ap_spawn.h (built-in radio AP start).
 $(BUILD)/ap_spawn_test: ap_spawn_test.cpp ../mazda/patches/common/ap_spawn.h | $(BUILD)
@@ -99,6 +99,10 @@ $(BUILD)/ap_spawn_test: ap_spawn_test.cpp ../mazda/patches/common/ap_spawn.h | $
 # bt16pair_test is a HOST binary exercising the event-driven GAL 1.6 BT state machine.
 $(BUILD)/bt16pair_test: bt16pair_test.cpp ../mazda/patches/blmjciaapa/bt16pair/bt16pair.cpp ../mazda/patches/blmjciaapa/oem/libdbus.cpp | $(BUILD)
 	$(HOST_CXX) -std=gnu++11 -O2 -Wall -Wextra -I../mazda/patches $(BT_INC) bt16pair_test.cpp ../mazda/patches/blmjciaapa/oem/libdbus.cpp -ldl -lpthread -o $@
+
+# merge_test is a HOST binary exercising svcjcinavi lane splicing and AAP syncBit stability.
+$(BUILD)/merge_test: merge_test.cpp ../mazda/patches/svcjcinavi/merge.cpp | $(BUILD)
+	$(HOST_CXX) -std=gnu++11 -O2 -Wall -Wextra -Werror=format -I../mazda/patches merge_test.cpp -ldl -lpthread -lrt -o $@
 
 # Convenience: `make gsi_test` builds build/gsi_test.
 $(TOOLS): %: $(BUILD)/%
