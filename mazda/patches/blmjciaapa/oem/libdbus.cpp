@@ -19,8 +19,17 @@ namespace {
 // the global scope if the dlopen didn't take.
 void *oem_sym(const char *name)
 {
-	static void *handle = dlopen("libdbus-1.so.3", RTLD_NOW | RTLD_GLOBAL);
-	void *sym = dlsym(handle ? handle : RTLD_DEFAULT, name);
+	static void *handle = []() -> void * {
+		void *h = dlopen("libdbus-1.so.3", RTLD_NOW | RTLD_NOLOAD);
+		if (!h) h = dlopen("libdbus-1.so.3", RTLD_NOW | RTLD_GLOBAL);
+		if (!h) h = dlopen("/usr/lib/libdbus-1.so.3", RTLD_NOW | RTLD_GLOBAL);
+		return h;
+	}();
+	if (!handle) {
+		LOGC("oem: libdbus-1.so.3 unavailable for %s", name);
+		return nullptr;
+	}
+	void *sym = dlsym(handle, name);
 	if (sym == nullptr) {
 		LOGC("oem: dlsym(%s) failed: %s", name, dlerror());
 	}
@@ -43,6 +52,10 @@ OEM_THUNK_VOID(dbus_connection_unref, (void *conn), (conn))
 OEM_THUNK(void *, dbus_message_new_signal,
           (const char *path, const char *iface, const char *member),
           (path, iface, member), nullptr)
+OEM_THUNK(void *, dbus_message_new_method_call,
+          (const char *destination, const char *path, const char *iface,
+           const char *method),
+          (destination, path, iface, method), nullptr)
 OEM_THUNK_VOID(dbus_message_iter_init_append,
                (void *msg, DBusMessageIter *iter), (msg, iter))
 OEM_THUNK(DBusBool, dbus_message_iter_append_basic,
@@ -50,6 +63,9 @@ OEM_THUNK(DBusBool, dbus_message_iter_append_basic,
           (iter, type, value), 0)
 OEM_THUNK(DBusBool, dbus_connection_send,
           (void *conn, void *msg, uint32_t *serial), (conn, msg, serial), 0)
+OEM_THUNK(void *, dbus_connection_send_with_reply_and_block,
+          (void *conn, void *msg, int timeout_milliseconds, void *error),
+          (conn, msg, timeout_milliseconds, error), nullptr)
 OEM_THUNK_VOID(dbus_connection_flush, (void *conn), (conn))
 OEM_THUNK_VOID(dbus_message_unref, (void *msg), (msg))
 
@@ -78,6 +94,8 @@ OEM_THUNK(int, dbus_message_iter_get_arg_type,
           (DBusMessageIter *iter), (iter), 0)
 OEM_THUNK_VOID(dbus_message_iter_get_basic,
                (DBusMessageIter *iter, void *value), (iter, value))
+OEM_THUNK_VOID(dbus_message_iter_recurse,
+               (DBusMessageIter *iter, DBusMessageIter *sub), (iter, sub))
 OEM_THUNK(int, dbus_message_iter_next, (DBusMessageIter *iter), (iter), 0)
 OEM_THUNK(int, dbus_connection_read_write,
           (void *conn, int timeout_ms), (conn, timeout_ms), 0)

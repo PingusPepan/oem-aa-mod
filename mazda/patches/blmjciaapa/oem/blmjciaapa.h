@@ -139,6 +139,7 @@ void *AudioManager_SendReplyRequestFocus_addr(void);
 void       *AapConnectionManager_instance(void);
 const char *AapConnectionManager_dev_name(void *cm);
 int         AapConnectionManager_session_state(void *cm);
+int         AapConnectionManager_dialog_state(void *cm);
 void        AapConnectionManager_NotifyBtPairingResult(void *cm, int result);
 void        AapConnectionManager_ActivateAapSession(void *cm);
 
