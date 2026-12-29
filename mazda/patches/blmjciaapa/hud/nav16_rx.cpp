@@ -11,8 +11,10 @@
 // (hud_nav16, here in blmjciaapa), reusing the same renderer (glyph map, street
 // fold, lanes) as the 1.5 callback path.
 //
+// The same socket carries the aa_splimit speed limit (AA_NAV16_MSG_SPEED_LIMIT).
+//
 // Lifecycle is bracketed by aap_create/destroy_session via hud.cpp, and only
-// armed when use_protocol_v1_6 is set. Fail-safe: any socket error just leaves
+// armed when use_protocol_v1_6 or aa_speed_limit is set. Fail-safe: any socket error just leaves
 // the receiver inactive — the seen-latch (hud_nav16_rx_seen) then stays false,
 // our_nav_cb keeps serving the legacy 1.5 callbacks, and the HUD falls back to
 // stock 1.5 behaviour instead of going dark.
@@ -36,6 +38,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 
 namespace {
 
@@ -45,6 +48,18 @@ pthread_t         g_thread    = 0;
 bool              g_thread_up = false;
 int               g_fd        = -1;
 int               g_stop_fd   = -1;   // eventfd: poll()ed by rx_main, written by stop()
+
+uint64_t mono_ms()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000u + static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+}
+
+bool valid_limit(const AaSpeedLimitPayload &p)
+{
+    return (p.limit == 0 || (p.limit >= 5 && p.limit <= 250)) && p.unit <= AA_SPEED_UNIT_MPH;
+}
 
 int open_rx_socket()
 {
@@ -74,15 +89,33 @@ void *rx_main(void *)
     }
     LOGD("nav16_rx: listening on abstract socket @%s", AA_NAV16_SOCKET_NAME);
 
+    // A speed limit not repeated by aa_splimit within AA_SPLIMIT_STALE_S is
+    // dropped (the reader has stopped).
+    bool     limit_held = false;
+    uint64_t limit_at   = 0;
+    const uint64_t stale_ms = static_cast<uint64_t>(AA_SPLIMIT_STALE_S) * 1000u;
+
     while (!g_stop.load(std::memory_order_relaxed)) {
-        // Block until a datagram or the stop eventfd fires — zero idle wakeups
-        // on this CPU-starved box, and stop() interrupts instantly. If the
-        // eventfd couldn't be created (g_stop_fd == -1: poll ignores negative
-        // fds), fall back to a 200 ms timeout so the g_stop check still runs.
+        // Block until a datagram or the stop eventfd fires (zero idle
+        // wakeups), or until a held limit goes stale. If the eventfd couldn't
+        // be created (g_stop_fd == -1: poll ignores negative fds), fall back
+        // to a 200 ms timeout so the g_stop check still runs.
+        int timeout = g_stop_fd >= 0 ? -1 : 200;
+        if (limit_held) {
+            const uint64_t now = mono_ms();
+            const uint64_t left = now - limit_at >= stale_ms ? 0 : stale_ms - (now - limit_at);
+            if (left == 0) {
+                LOGD("nav16_rx: speed limit not repeated for %d s, dropped", AA_SPLIMIT_STALE_S);
+                hud_feed_speed_limit(0, 0);
+                limit_held = false;
+                continue;
+            }
+            if (timeout < 0 || static_cast<uint64_t>(timeout) > left) timeout = static_cast<int>(left);
+        }
         struct pollfd pfd[2];
         pfd[0].fd = g_fd;      pfd[0].events = POLLIN; pfd[0].revents = 0;
         pfd[1].fd = g_stop_fd; pfd[1].events = POLLIN; pfd[1].revents = 0;
-        int r = poll(pfd, 2, (g_stop_fd >= 0) ? -1 : 200);
+        int r = poll(pfd, 2, timeout);
         if (r <= 0) continue;                 // timeout or EINTR
         if (pfd[1].revents & POLLIN) break;   // hud_nav16_rx_stop() signaled
         if (!(pfd[0].revents & POLLIN)) continue;
@@ -104,6 +137,23 @@ void *rx_main(void *)
         if (len < 2 || len > AA_NAV16_MAX_FRAME ||
             (ssize_t)(sizeof(AaNav16Hdr) + (size_t)len) > n) {
             LOGW("nav16_rx: bad len %d (n=%ld) — dropping", len, (long)n);
+            continue;
+        }
+        // Speed-limit message from aa_splimit: not a GAL frame, so it must not
+        // latch the 1.6 path below.
+        const uint8_t *frame = reinterpret_cast<const uint8_t *>(buf) + sizeof(AaNav16Hdr);
+        if (((frame[0] << 8) | frame[1]) == AA_NAV16_MSG_SPEED_LIMIT) {
+            AaSpeedLimitPayload p;
+            if (len < 2 + (int)sizeof(p)) continue;
+            std::memcpy(&p, frame + 2, sizeof(p));
+            if (!valid_limit(p)) {
+                LOGW("nav16_rx: speed limit %u unit %u out of range, dropping",
+                     (unsigned)p.limit, (unsigned)p.unit);
+                continue;
+            }
+            hud_feed_speed_limit(p.limit, p.unit);
+            limit_held = p.limit != 0;
+            limit_at   = mono_ms();
             continue;
         }
         // Latch BEFORE feeding: a validated frame is the proof the whole 1.6
