@@ -141,6 +141,12 @@ them. Every flavour's numbers are measured at density 141 and par 10670, what th
 widths by density / 141 × 10670 / par, and positions (`anchors`, `band`) from the nearer screen
 edge. The AA app-bar check scales the same way. At 141 and 10670 nothing changes.
 
+The screen image itself is not stretched back. Each digit is cut out at the scaled size and
+resampled to the templates' 12×20, which undoes the stretch, so one set of templates serves every
+density. A digit that does not read is also tried in quarter-pixel steps around its cut (up
+to 0.75 px sideways, 0.25 px up and down) and the best match counts: on a narrow digit, half a
+pixel is enough to miss `ncc_min`. A digit that reads as cut is left alone.
+
 jciAAPA loads `/etc/aap_system_attributes.xml` on units that boot `sm_WCP.conf` (WCP boards) or
 with `wireless = true`, and `/etc/aap_system_attributes_UCP.xml` otherwise; the reader picks the
 file the same way. Only the `<par>` inside the `800x480` `<resolution>` counts; without one the
@@ -533,6 +539,6 @@ HUD output empty instead of re-sending the previous session's last maneuver.
 * While the OEM navigation owns the GPS, the position is not updated, so the country (and unit)
   stays at the last fix taken before it started.
 * Screen density: checked on real frames at 141 / 10670 (the car's own captures) and at
-  153 / 15880 (Google Maps and Waze screenshots from a wide-screen kit, every sign read; the Waze
-  flavour was built from those same Waze frames). Other densities and par values are not yet
+  153 / 15880 (Google Maps and Waze screenshots from a wide-screen kit, every sign read: 40, 50 and
+  120 on Google Maps, 50 on Waze; the Waze flavour was built from those same Waze frames). Other densities and par values are not yet
   checked against frames captured at them.

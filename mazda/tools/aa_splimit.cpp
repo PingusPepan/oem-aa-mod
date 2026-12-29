@@ -974,30 +974,51 @@ int classify_digits(const Sign *s, int ww, int wh, const DigitSpan *dig, int nd,
         float bw = s->digit_pitch * bh / s->digit_h;
         float bx = cxk - bw * 0.5f;
         float by = static_cast<float>(dig[k].y0);
-        uint8_t *patch = res->patch[k];
-        for (int j = 0; j < kDH; j++) {
-            float sy = by + (j + 0.5f) * bh / kDH - 0.5f;
-            int y0 = static_cast<int>(floorf(sy));
-            float fy = sy - y0;
-            for (int i = 0; i < kDW; i++) {
-                float sx = bx + (i + 0.5f) * bw / kDW - 0.5f;
-                int x0 = static_cast<int>(floorf(sx));
-                float fx = sx - x0;
-                float acc = 0;
-                for (int q = 0; q < 4; q++) {
-                    int xx = x0 + (q & 1), yy = y0 + (q >> 1);
-                    float wgt = ((q & 1) ? fx : 1 - fx) * ((q >> 1) ? fy : 1 - fy);
-                    int v = 255;
-                    if (xx >= 0 && yy >= 0 && xx < ww && yy < wh && W.zone[yy * ww + xx] &&
-                        (owner[xx] < 0 || owner[xx] == k))
-                        v = W.L[yy * ww + xx];
-                    acc += wgt * v;
+        // The box moved by (ox, oy) pixels.
+        auto sample = [&](float ox, float oy, uint8_t *patch) {
+            for (int j = 0; j < kDH; j++) {
+                float sy = by + oy + (j + 0.5f) * bh / kDH - 0.5f;
+                int y0 = static_cast<int>(floorf(sy));
+                float fy = sy - y0;
+                for (int i = 0; i < kDW; i++) {
+                    float sx = bx + ox + (i + 0.5f) * bw / kDW - 0.5f;
+                    int x0 = static_cast<int>(floorf(sx));
+                    float fx = sx - x0;
+                    float acc = 0;
+                    for (int q = 0; q < 4; q++) {
+                        int xx = x0 + (q & 1), yy = y0 + (q >> 1);
+                        float wgt = ((q & 1) ? fx : 1 - fx) * ((q >> 1) ? fy : 1 - fy);
+                        int v = 255;
+                        if (xx >= 0 && yy >= 0 && xx < ww && yy < wh && W.zone[yy * ww + xx] &&
+                            (owner[xx] < 0 || owner[xx] == k))
+                            v = W.L[yy * ww + xx];
+                        acc += wgt * v;
+                    }
+                    patch[j * kDW + i] = static_cast<uint8_t>(acc + 0.5f);
                 }
-                patch[j * kDW + i] = static_cast<uint8_t>(acc + 0.5f);
             }
-        }
+        };
+        uint8_t *patch = res->patch[k];
+        sample(0, 0, patch);
         float sc = 0;
         int d = s->ntpl ? classify(s, patch, &sc) : -1;
+        // The span is cut at whole pixels, so its box can sit half a pixel off
+        // the glyph, which costs a narrow one much of its score: try a digit
+        // that does not read in quarter-pixel steps around it. res->patch
+        // stays as cut, for the hold comparison.
+        if (s->ntpl && d < 0) {
+            uint8_t moved[kDW * kDH];
+            for (int a = -3; a <= 3; a++)
+                for (int b = -1; b <= 1; b++) {
+                    if (!a && !b) continue;
+                    sample(a * 0.25f, b * 0.25f, moved);
+                    float msc = 0;
+                    const int md = classify(s, moved, &msc);
+                    if (msc <= sc) continue;
+                    sc = msc;
+                    d = md;
+                }
+        }
         if (!s->ntpl) sc = 0;
         res->digits[k] = d < 0 ? '?' : static_cast<char>('0' + d);
         if (sc < minsc) minsc = sc;
@@ -1210,9 +1231,11 @@ bool sign_window(const Source *src, const Sign *s, int cx, int cy, int *wx, int 
     return *wx >= 0 && *wy >= 0 && *wx + *ww <= src->w && *wy + *wh <= src->h;
 }
 
-// Check for the sign centred near (cx, cy) and read it.
+// Check for the sign centred near (cx, cy) and read it. A sign found off that
+// centre can be cut by the window: if it does not read, it is looked at once
+// more at its own centre (second: this is that look).
 int verify_at(const Source *src, Sign *s, int cx, int cy, Result *res, bool allow_skip,
-              uint32_t *hash_out) {
+              uint32_t *hash_out, bool second = false) {
     int wx, wy, ww, wh;
     if (!sign_window(src, s, cx, cy, &wx, &wy, &ww, &wh)) return ST_NONE;
     Win &W = g_win;
@@ -1261,7 +1284,12 @@ int verify_at(const Source *src, Sign *s, int cx, int cy, Result *res, bool allo
     memcpy(res->rgb, W.rgb, static_cast<size_t>(n) * 3);
     res->ndig = 0;
     res->digits[0] = 0;
-    return read_digits(s, ww, wh, res);
+    const int st = read_digits(s, ww, wh, res);
+    if (st == ST_READ || second || (abs(res->cx - cx) <= 1 && abs(res->cy - cy) <= 1)) return st;
+    static Result centred;
+    if (verify_at(src, s, res->cx, res->cy, &centred, false, nullptr, true) != ST_READ) return st;
+    *res = centred;
+    return ST_READ;
 }
 
 // Coarse band search: outline-colour mask at half resolution, dilated;
