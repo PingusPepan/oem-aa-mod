@@ -128,9 +128,9 @@ installed and the order, e.g. `flavours installed: google_maps(10), waze(20)` an
 
 Digit templates in the flavour folder are captured from the car's screen; they always win. A digit
 with none falls back to `seed/<digit>.pgm`, rendered in the app's font, until a captured one is
-added (see Training data). `google_maps` has captured 0, 1, 2, 3, 5, 6, 7, 8, 9 and a seed for 4;
+added (see Training data). `google_maps` has all ten captured;
 `waze` has captured 0 and 5 and seeds for the rest (Roboto Medium). The
-reader logs which is which, e.g. `10 templates (digits '012356789', seeds '4')`.
+reader logs which is which, e.g. `10 templates (digits '05', seeds '12346789')`.
 
 ### Screen density
 
@@ -531,7 +531,6 @@ HUD output empty instead of re-sending the previous session's last maneuver.
 ## Open points
 
 * The US sign is read with the EU sign's digits until real US frames are harvested.
-* 4 reads from a seed until the car shows it.
 * Bottom-bar layouts are found by search only, until there are frames to take anchors from.
 * `cielo`: recognised and read from full-screen map and split-screen frames with the app bar on
   the left; the app bar on the right or at the bottom is checked the same way, but not yet
