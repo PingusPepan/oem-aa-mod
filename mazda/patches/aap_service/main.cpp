@@ -10,6 +10,7 @@
 #include "log.h"
 #include "audio/audio.h"
 #include "navi/navi.h"
+#include "net/link_tolerance.h"
 #include "net/sockbuf.h"
 #include "common/config.h"
 #include "common/preload_guard.h"
@@ -45,6 +46,12 @@ void aap_service_patch_init()
     // Not gated on `wireless`: the AA TCP listener is created at startup, before
     // any session, and only Wi-Fi sessions use it (USB carries no TCP).
     aap_service_net::init();
+
+    if (libpatch_config::wireless_enabled() && libpatch_config::aa_link_tolerance()) {
+        aap_service_net::link_tolerance_init();
+    } else {
+        LOGD("wireless or aa_link_tolerance is false -> stock ping and receive timeouts");
+    }
 }
 
 } // namespace
