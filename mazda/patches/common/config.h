@@ -77,6 +77,11 @@
 //                                     needs it. Scheme 4 (AA hub) and 0 (no hub yet) pass
 //                                     through, so a unit with the AA hub is unaffected. Read
 //                                     by blmjciaapa (default true).
+//   aa_link_tolerance = true|false    keep a session through a Wi-Fi dropout of up to about
+//                                     10 s: ping timeout 3 -> 10 s, Wi-Fi receive timeout
+//                                     5 -> 14 s. Only with wireless = true; the ping
+//                                     timeout then applies to USB sessions as well. Read by
+//                                     aap_service (default true).
 //   wireless          = true|false    enable wireless Android Auto: give jciAAPA the
 //                                     "new_hw" service arg sm_WCP.conf sets, start
 //                                     wireless sessions in blmjciaapa, and inject the
@@ -335,6 +340,7 @@ struct Settings {
     bool         bt_pairing_show_device_notification = false;
     bool         compass_always_on = false;
     bool         aa_hub_override   = true;      // report the AA hub when it is absent
+    bool         aa_link_tolerance = true;      // longer ping / Wi-Fi receive timeouts
     // Wireless Android Auto.
     bool         wireless          = false;
     char         aa_ssid[64]       = "MazdaAA";
@@ -413,6 +419,8 @@ inline void apply_kv(const char *key, const char *val, void *ud)
         s.compass_always_on = parse_bool(val, s.compass_always_on);
     } else if (strcasecmp(key, "aa_hub_override") == 0) {
         s.aa_hub_override = parse_bool(val, s.aa_hub_override);
+    } else if (strcasecmp(key, "aa_link_tolerance") == 0) {
+        s.aa_link_tolerance = parse_bool(val, s.aa_link_tolerance);
     } else if (strcasecmp(key, "wireless") == 0) {
         s.wireless = parse_bool(val, s.wireless);
     } else if (strcasecmp(key, "aa_ssid") == 0) {
@@ -453,7 +461,7 @@ inline void log_effective(const char *prefix)
             "unmute_starts_playback=%s "
             "block_headunit_media_play=%s bt_pairing_bypass_all_devices=%s "
             "bt_pairing_show_device_notification=%s compass_always_on=%s "
-            "aa_hub_override=%s wireless=%s aa_ssid=\"%s\" aa_psk(len=%u) aa_channel=%u aa_security=%u "
+            "aa_hub_override=%s aa_link_tolerance=%s wireless=%s aa_ssid=\"%s\" aa_psk(len=%u) aa_channel=%u aa_security=%u "
             "aa_iface=%s aa_bssid=%s aa_hidden=%s aa_tcp_ip=%s aa_tcp_port=%u aa_ap_ip=%s",
          prefix,
          s.touch ? "true" : "false",
@@ -472,6 +480,7 @@ inline void log_effective(const char *prefix)
          s.bt_pairing_show_device_notification ? "true" : "false",
          s.compass_always_on ? "true" : "false",
          s.aa_hub_override ? "true" : "false",
+         s.aa_link_tolerance ? "true" : "false",
          s.wireless ? "true" : "false",
          s.aa_ssid, (unsigned)strlen(s.aa_psk), s.aa_channel, s.aa_security,
          s.aa_iface, s.aa_bssid[0] ? s.aa_bssid : "(live iface MAC)",
@@ -527,6 +536,7 @@ inline bool         bt_pairing_bypass_all_devices() { return settings().bt_pairi
 inline bool         bt_pairing_show_device_notification() { return settings().bt_pairing_show_device_notification; }
 inline bool         compass_always_on() { return settings().compass_always_on; }
 inline bool         aa_hub_override()   { return settings().aa_hub_override; }
+inline bool         aa_link_tolerance() { return settings().aa_link_tolerance; }
 inline bool         wireless_enabled()  { return settings().wireless; }
 inline const char  *aa_ssid()     { return settings().aa_ssid; }
 inline const char  *aa_psk()      { return settings().aa_psk; }

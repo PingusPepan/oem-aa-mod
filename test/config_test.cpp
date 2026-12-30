@@ -210,6 +210,16 @@ int main()
             CHECK(s.hud_fold_latin, "hud_fold_latin=true");
         }
 
+        // aa_link_tolerance defaults to on, and garbage keeps the default
+        {
+            libpatch_config::Settings s;
+            CHECK(s.aa_link_tolerance, "aa_link_tolerance default true");
+            libpatch_config::apply_kv("aa_link_tolerance", "maybe", &s);
+            CHECK(s.aa_link_tolerance, "aa_link_tolerance=maybe keeps true");
+            libpatch_config::apply_kv("aa_link_tolerance", "false", &s);
+            CHECK(!s.aa_link_tolerance, "aa_link_tolerance=false");
+        }
+
         // key names are case-insensitive
         {
             libpatch_config::Settings s;
