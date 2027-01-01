@@ -64,7 +64,7 @@ HUD_DIR       := ../mazda/patches/blmjciaapa/hud
 HOST_CXXFLAGS := -std=gnu++11 -O2 -Wall -Wextra -I$(HUD_DIR) -I../mazda/patches
 
 BUILD := build
-TOOLS := gsi_test lane_test nav16_test config_test merge_syncbit_test ap_spawn_test
+TOOLS := gsi_test lane_test nav16_test config_test merge_syncbit_test ap_spawn_test cert_time_test cert_time_test_arm
 BINS  := $(addprefix $(BUILD)/,$(TOOLS))
 
 .PHONY: all clean $(TOOLS)
@@ -94,6 +94,17 @@ $(BUILD)/merge_syncbit_test: merge_syncbit_test.cpp | $(BUILD)
 # ap_spawn_test is a HOST binary exercising common/ap_spawn.h (built-in radio AP start).
 $(BUILD)/ap_spawn_test: ap_spawn_test.cpp ../mazda/patches/common/ap_spawn.h | $(BUILD)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
+
+# cert_time_test is a HOST binary (needs libssl-dev); cert_time_test_arm runs on the CMU or under qemu-arm.
+TLS_DIR := ../mazda/patches/aap_service/tls
+$(BUILD)/cert_time_test: cert_time_test.cpp $(TLS_DIR)/cert_time.cpp | $(BUILD)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $^ -lcrypto -ldl -lpthread -o $@
+
+$(BUILD)/cert_time_test_arm: cert_time_test.cpp crypto_stub.c | $(BUILD)
+	mkdir -p $(BUILD)/stub
+	$(CC) $(CFLAGS) -shared -fPIC -Wl,-soname,libcrypto.so.1.0.0 crypto_stub.c -o $(BUILD)/stub/libcrypto.so
+	$(CXX) $(CXXFLAGS) -DTEST_PRELOADED -D_GLIBCXX_USE_CXX11_ABI=0 $< -o $@ \
+		--sysroot=$(SYSROOT) -static-libstdc++ -static-libgcc -L$(BUILD)/stub -lcrypto
 
 # Convenience: `make gsi_test` builds build/gsi_test.
 $(TOOLS): %: $(BUILD)/%

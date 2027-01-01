@@ -25,7 +25,7 @@ jobs:
   # Host self-tests — pure g++ builds that run on the runner itself, so
   # this job needs no cross toolchain and reports independently of the
   # (slower) ARM build job. nav16_test, config_test and ap_spawn_test
-  # qualify: gsi_test/lane_test are on-device ARM tools (lane_test also needs
+  # qualify, and so does cert_time_test (libssl-dev): gsi_test/lane_test are on-device ARM tools (lane_test also needs
   # a local-only dbus header).
   test:
     runs-on: ubuntu-latest
@@ -57,6 +57,17 @@ jobs:
 
       - name: Run ap_spawn_test
         run: ./test/build/ap_spawn_test
+
+      - name: Build cert_time_test (host g++)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev
+          make -C test cert_time_test
+
+      - name: Run cert_time_test
+        run: |
+          ./test/build/cert_time_test test/certs stock
+          ./test/build/cert_time_test test/certs ignore
 
   build:
     runs-on: ubuntu-latest
