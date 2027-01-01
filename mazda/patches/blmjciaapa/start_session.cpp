@@ -30,6 +30,7 @@
 #include "common/config.h"
 #include "common/preload.h"
 #include "aaw_session.h"
+#include "bt16pair/bt16pair.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -129,6 +130,8 @@ extern "C" PRELOAD_EXPORT int aap_start_session(void *a0, void *a1)
         LOGE("aap_start_session: real implementation unresolved");
         return 0;
     }
+
+    bt16pair_note_session_start();
 
     const int rc = real(a0, a1);
 

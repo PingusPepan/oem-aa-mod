@@ -64,7 +64,8 @@ HUD_DIR       := ../mazda/patches/blmjciaapa/hud
 HOST_CXXFLAGS := -std=gnu++11 -O2 -Wall -Wextra -I$(HUD_DIR) -I../mazda/patches
 
 BUILD := build
-TOOLS := gsi_test lane_test nav16_test config_test merge_syncbit_test ap_spawn_test
+TOOLS := gsi_test lane_test nav16_test config_test merge_syncbit_test ap_spawn_test \
+         bt16pair_consent_test
 BINS  := $(addprefix $(BUILD)/,$(TOOLS))
 
 .PHONY: all clean $(TOOLS)
@@ -93,6 +94,11 @@ $(BUILD)/merge_syncbit_test: merge_syncbit_test.cpp | $(BUILD)
 
 # ap_spawn_test is a HOST binary exercising common/ap_spawn.h (built-in radio AP start).
 $(BUILD)/ap_spawn_test: ap_spawn_test.cpp ../mazda/patches/common/ap_spawn.h | $(BUILD)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
+
+# bt16pair_consent_test is a HOST binary exercising blmjciaapa/bt16pair/consent.h
+# (device-settings answer -> pairing-bypass consent).
+$(BUILD)/bt16pair_consent_test: bt16pair_consent_test.cpp ../mazda/patches/blmjciaapa/bt16pair/consent.h | $(BUILD)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
 
 # Convenience: `make gsi_test` builds build/gsi_test.

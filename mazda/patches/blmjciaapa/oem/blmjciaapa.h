@@ -134,8 +134,11 @@ void *AudioManager_SendReplyRequestFocus_addr(void);
 //   AapConnectionManager_ActivateAapSession(cm)
 //       -> the OEM "AA connected" activation itself (StartResourcesControl,
 //          ResumeLastMode, NotifyBTConnectionComplete, mode:=3). Takes NO
-//          mode precondition, so it can be invoked directly to force
-//          activation when the in-band BT pairing is skipped (dongle GAL 1.6).
+//          mode precondition and runs on the caller's thread. To activate a
+//          session whose in-band BT pairing is skipped, deliver a pairing
+//          result through AAPA_BTPairingResult_svc instead: that reaches
+//          NotifyBtPairingResult on the OEM worker thread, with its
+//          CONNECTED(2) guard.
 void       *AapConnectionManager_instance(void);
 const char *AapConnectionManager_dev_name(void *cm);
 int         AapConnectionManager_session_state(void *cm);

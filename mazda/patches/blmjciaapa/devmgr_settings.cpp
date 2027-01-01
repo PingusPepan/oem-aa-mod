@@ -19,6 +19,7 @@
 #include "log.h"
 #include "common/preload.h"
 #include "aaw_session.h"
+#include "bt16pair/bt16pair.h"
 
 #include <cstdint>
 
@@ -72,5 +73,7 @@ extern "C" PRELOAD_EXPORT int eDevMgrGetDeviceSettings(unsigned a1, unsigned a2,
     // A real device: keep its handle for the wireless->wired handoff replay.
     aaw_session::note_real_devmgr_handle(a1, a2);
     edmgs_fn real = real_edmgs();
-    return real ? real(a1, a2, settings) : 0xff;
+    const int rc = real ? real(a1, a2, settings) : 0xff;
+    bt16pair_note_device_settings(rc, settings);
+    return rc;
 }
