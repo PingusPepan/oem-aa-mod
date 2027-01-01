@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // aap_service patch entry point. Process gating and module startup live here;
-// feature implementation belongs in the navi/ and audio/ modules.
+// feature implementation belongs in the navi/, audio/, net/ and tls/ modules.
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -11,6 +11,7 @@
 #include "audio/audio.h"
 #include "navi/navi.h"
 #include "net/sockbuf.h"
+#include "tls/cert_time.h"
 #include "common/config.h"
 #include "common/preload_guard.h"
 
@@ -40,6 +41,12 @@ void aap_service_patch_init()
         aap_service_navi::init();
     } else {
         LOGD("use_protocol_v1_6=false -> GAL 1.5 (stock); navi module inert");
+    }
+
+    if (libpatch_config::ignore_cert_time()) {
+        aap_service_tls::init();
+    } else {
+        LOGD("ignore_cert_time=false -> stock certificate validity check");
     }
 
     // Not gated on `wireless`: the AA TCP listener is created at startup, before
