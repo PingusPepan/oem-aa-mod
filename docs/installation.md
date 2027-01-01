@@ -295,6 +295,13 @@ the street, so it is safe to enable everywhere if preferred.
   Lane guidance is part of the 1.6 protocol, so it is sent automatically
   whenever `use_protocol_v1_6 = true` (and never at stock 1.5).
 
+  With a wireless USB dongle, the first connection shows the head unit's
+  **Enable Android Auto** pop-up: **Agree** starts Android Auto and stores the
+  dongle, **Disagree** keeps Android Auto off for the dongle. Later connections
+  follow that answer without the pop-up. To turn Android Auto back on after
+  Disagree, switch **Settings › Devices › Android Auto** to On and reconnect
+  the dongle.
+
 - **`aa_audio_low_latency`** fixes Android Auto **guidance-audio clipping** — one
   opt-in switch covering all three edges of a spoken prompt. It is `false` by default
   because it touches the live audio path; off, the unit behaves stock.

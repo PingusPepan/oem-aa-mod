@@ -6,13 +6,17 @@
 #define LOG_TAG "BT16PAIR"
 #include "../log.h"
 #include "bt16pair.h"
+#include "consent.h"
 
 #include "common/config.h"        // libpatch_config::use_protocol_v1_6()
+#include "common/preload.h"       // PRELOAD_EXPORT, resolve_real_symbol()
 #include "../oem/blmjciaapa.h"    // AapConnectionManager_* accessors
 #include "../oem/libdbus.h"
 #include "common/thread_util.h"
 
+#include <atomic>
 #include <pthread.h>
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <string.h>
@@ -60,9 +64,38 @@ constexpr char const *kDongleDevNames[] = {
 // the AOA session connects (the dongle parks here at GAL 1.6 waiting for
 // the BT pairing request the phone never sends), ACTIVATED once
 // ActivateAapSession runs.
-constexpr int kStateIdle      = 0;   // IDLE
 constexpr int kStateConnected = 2;   // CONNECTED (dongle parks here at GAL 1.6)
 constexpr int kStateActivated = 3;   // ACTIVATED
+
+// Bluetooth object: u8, 1 once the OEM has started the Bluetooth connection
+// for this device, cleared on disconnect. The OEM starts it only when the
+// video sink is up and no dialog is on screen, and from then on waits for the
+// pairing result.
+constexpr unsigned kBtConnStarted = 0x15;
+
+// First-connection dialog answers as the OEM reports them to the device
+// registry.
+constexpr int kDialogResultAgreed   = 3;
+constexpr int kDialogResultRefused  = 4;
+
+constexpr const char *kCdrpSoname = "libjcicdrp_client.so";
+constexpr const char *kCdrpPath   = "/jci/lib/libjcicdrp_client.so";
+
+using bt16pair::consent_name;
+using bt16pair::kConsentUndecided;
+using bt16pair::kConsentKnown;
+using bt16pair::kConsentPending;
+using bt16pair::kConsentAgreed;
+using bt16pair::kConsentRefused;
+using bt16pair::kConsentUnclassified;
+
+// Whether the user has allowed Android Auto for the connected device
+// (a bt16pair::Consent).
+std::atomic<int> g_consent(kConsentUndecided);
+
+// Bumped on every session start, so a waiting activator can tell that the
+// session it was armed for is gone.
+std::atomic<unsigned> g_session_seq(0);
 
 constexpr const char *kServiceBusFallback =
     "unix:path=/tmp/dbus_service_socket";
@@ -76,11 +109,12 @@ constexpr const char *kNotificationMember = "ETCNotification";
 typedef int (*ProjStatusFn)(void *user, int ev, void *data);
 ProjStatusFn g_orig_proj_cb = nullptr;
 
-// Single-flight guard for the deferred activator: at most one poll
-// thread in flight at a time, re-armable per device connect once the
-// previous one has exited.
+// Single-flight guard for the deferred activator: at most one poll thread
+// per session, re-armable within the session once the previous one has
+// exited.
 pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 bool g_activator_running = false;
+unsigned g_activator_seq = 0;      // session the in-flight activator serves
 
 // Match known dongle names as case-insensitive substrings of the current
 // device name.
@@ -162,117 +196,186 @@ void show_detected_device_notification(const char *device_name)
     dbus_connection_unref(conn);
 }
 
+bool bt_connection_started()
+{
+    void *aap = Singleton_AapProc_GetInstance();
+    void *bt  = aap ? AapProc_GetBluetooth(aap) : nullptr;
+    if (!bt) return false;
+    return *(static_cast<const volatile unsigned char *>(bt) + kBtConnStarted) == 1;
+}
+
 // Deferred activator.
 //
-// The ProjectionStatusCb runs on the SDK IPC thread when projection is
-// set up. On a wired phone the OEM then receives the in-band Bluetooth
-// pairing request, calls NotifyBtPairingResult(success), and that runs
-// ActivateAapSession — which is what actually gives AA the video focus.
-// Over wireless dongles at GAL 1.6 the phone deliberately skips that
-// pairing request, so the OEM parks at state CONNECTED(2) forever and
-// video focus is never granted.
+// Runs only for the dongle (the caller gates on the device name). On a wired
+// phone the OEM receives the in-band Bluetooth pairing request and its
+// pairing-result handler activates the session, which is what gives AA the
+// video focus. Over a wireless dongle at GAL 1.6 the phone skips that
+// request, so the OEM parks at CONNECTED(2) forever.
 //
-// This thread only ever runs for the dongle (the caller gates on
-// dev=="AAWireless", "smartBox" etc), so we watch for that exact stuck state.
-// Each poll:
-//   - if AA already holds video focus, or state==ACTIVATED(3), a genuine
-//     activation happened (GAL 1.5, or a pairing that did arrive) — do
-//     nothing.
-//   - if state==CONNECTED(2) — this is the dongle parked waiting for
-//     the missing BT pairing — call ActivateAapSession(cm) directly,
-//     once. That is exactly the activation the missing pairing-result
-//     path performs (StartResourcesControl, ResumeLastMode,
-//     NotifyBTConnectionComplete, state:=ACTIVATED(3)); it takes no
-//     precondition.
-//   - otherwise (state IDLE(0) / transient) keep polling until the AOA
-//     session connects and state becomes CONNECTED(2), up to the grace
-//     ceiling.
-// The session-state offset (0xdc) was empirically triangulated, so gating
-// on state==CONNECTED(2) is now safe. Single-flight guard + once-per-SETUP
-// nature prevent any double activation.
-void *activator_thread(void *)
+// This thread waits until the OEM is itself waiting for that pairing result,
+// then delivers a successful one through the OEM's own handler, so the
+// activation runs on the OEM worker thread. Each poll:
+//   - a newer session has started, or the session left CONNECTED(2) after
+//     reaching it: the session this thread was armed for is gone. Stop.
+//   - AA already holds video focus, or state==ACTIVATED(3): a genuine
+//     activation happened (a pairing request that did arrive). Stop.
+//   - Android Auto is refused for the device: Disagree, now or on an earlier
+//     connection, or switched Off in Settings. Stop, as the OEM does.
+//   - state==CONNECTED(2), the OEM has started the Bluetooth connection and
+//     the device is allowed (known, or the user pressed Agree): deliver the
+//     pairing result, once.
+//   - state==CONNECTED(2) and the OEM's device-settings query gave neither
+//     the new-device nor the known-device answer: the OEM shows no dialog and
+//     starts no Bluetooth connection, so deliver the pairing result at once.
+//   - otherwise keep waiting.
+// The wait for CONNECTED(2) is bounded. The wait after it is not: the
+// first-connection dialog stays up until the user answers it, and the thread
+// ends with the session. Any other wait longer than ~10 s is logged as a
+// warning and the thread keeps waiting.
+void *activator_thread(void *arg)
 {
-    const int        kGraceTries = 30;     // ~3 s ceiling to reach CONNECTED(2)
-    const useconds_t kStepUs     = 100000; // 100 ms poll interval
+    const unsigned   my_seq        = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg));
+    const int        kConnectTries = 30;     // ~3 s ceiling to reach CONNECTED(2)
+    const useconds_t kStepUs       = 100000; // 100 ms poll interval
+    const int        kStallPolls   = 100;    // ~10 s before a stalled wait is logged
 
-    LOGD("bt16pair: activator thread started (poll up to %d x %d ms for "
-         "state==CONNECTED(2), then force ActivateAapSession)",
-         kGraceTries, static_cast<int>(kStepUs / 1000));
+    LOGD("bt16pair: activator thread started for session #%u (poll every %d ms)",
+         my_seq, static_cast<int>(kStepUs / 1000));
 
-    bool injected = false;
-    for (int i = 0; i < kGraceTries; ++i) {
+    bool injected       = false;
+    bool connected_seen = false;
+    int  logged_consent = -1;
+    int  logged_bt      = -1;
+    int  waited_polls   = 0;
+    bool stall_logged   = false;
+    for (int i = 0; ; ++i) {
+        if (g_session_seq.load() != my_seq) {
+            LOGD("bt16pair: a newer session started; activator for #%u stops", my_seq);
+            break;
+        }
+
         void *aap = Singleton_AapProc_GetInstance();
         void *vm  = aap ? AapProc_GetVideoManager(aap) : nullptr;
         int   focus = vm ? VideoManager_IsAAVideoInFocus(vm) : 0;
         void *cm  = AapConnectionManager_instance();
         int   state = cm ? AapConnectionManager_session_state(cm) : -1;
+        const int  consent    = g_consent.load();
+        const bool bt_started = bt_connection_started();
 
-        LOGV("bt16pair: activator poll #%d/%d: aap=%p vm=%p focus=%d cm=%p "
-             "state=%d", i + 1, kGraceTries, aap, vm, focus, cm, state);
+        LOGV("bt16pair: activator poll #%d: focus=%d cm=%p state=%d consent=%s "
+             "bt_started=%d", i + 1, focus, cm, state, consent_name(consent),
+             bt_started ? 1 : 0);
 
         // Natural activation already happened — nothing to do.
         if (focus || state == kStateActivated) {
             LOGD("bt16pair: AA activated on its own after ~%d ms "
-                 "(focus=%d state=%d); no inject needed", i * 100, focus, state);
+                 "(focus=%d state=%d); no pairing result needed",
+                 i * 100, focus, state);
             break;
         }
 
-        // The dongle-stuck state: AOA session up, parked waiting for a BT
-        // pairing that will never arrive. Force the activation the OEM
-        // would have run on pairing success.
         if (cm && state == kStateConnected) {
-            LOGD("bt16pair: state==CONNECTED(2) (dongle stuck) after "
-                 "~%d ms — forcing ActivateAapSession(cm=%p)", i * 100, cm);
-            AapConnectionManager_ActivateAapSession(cm);
-            injected = true;
+            connected_seen = true;
 
-            void *vm2 = aap ? AapProc_GetVideoManager(aap) : nullptr;
-            int   f2  = vm2 ? VideoManager_IsAAVideoInFocus(vm2) : 0;
-            int   s2  = AapConnectionManager_session_state(cm);
-            LOGD("bt16pair: post-inject AA video focus=%d state=%d", f2, s2);
+            if (consent == kConsentRefused) {
+                LOGD("bt16pair: Android Auto is off for this device "
+                     "(Disagree or Settings); not activating");
+                break;
+            }
+
+            if (consent == kConsentUnclassified) {
+                LOGD("bt16pair: state==CONNECTED(2), device-settings query "
+                     "unclassified after ~%d ms — delivering pairing result",
+                     i * 100);
+                AAPA_BTPairingResult_svc(nullptr, nullptr, 1);
+                injected = true;
+                break;
+            }
+
+            // The OEM is parked waiting for a pairing result that will never
+            // arrive, and the device is allowed. Deliver it.
+            if (bt_started &&
+                (consent == kConsentKnown || consent == kConsentAgreed)) {
+                LOGD("bt16pair: state==CONNECTED(2), BT connection started, "
+                     "consent=%s after ~%d ms — delivering pairing result",
+                     consent_name(consent), i * 100);
+                AAPA_BTPairingResult_svc(nullptr, nullptr, 1);
+                injected = true;
+                break;
+            }
+
+            if (consent != logged_consent || (bt_started ? 1 : 0) != logged_bt) {
+                LOGD("bt16pair: waiting (consent=%s bt_started=%d)",
+                     consent_name(consent), bt_started ? 1 : 0);
+                logged_consent = consent;
+                logged_bt      = bt_started ? 1 : 0;
+                waited_polls   = 0;
+                stall_logged   = false;
+            }
+
+            // Only an open dialog is expected to keep the session waiting.
+            // Anything else this long means the OEM never reached the point
+            // of waiting for the pairing result; keep waiting, but say so.
+            if (consent != kConsentPending && !stall_logged &&
+                ++waited_polls >= kStallPolls) {
+                LOGW("bt16pair: still waiting after ~%d ms (consent=%s "
+                     "bt_started=%d); Android Auto not activated yet",
+                     kStallPolls * 100, consent_name(consent),
+                     bt_started ? 1 : 0);
+                stall_logged = true;
+            }
+        } else if (connected_seen) {
+            LOGD("bt16pair: session left CONNECTED(2) (state=%d); not activating",
+                 state);
+            break;
+        } else if (i >= kConnectTries) {
+            // The session never reached CONNECTED(2), so there is nothing to
+            // activate.
+            LOGD("bt16pair: session did not reach CONNECTED(2) within ~%d ms "
+                 "(state=%d); not activating", i * 100, state);
             break;
         }
 
         usleep(kStepUs);
     }
 
-    if (!injected) {
-        // Grace elapsed without ever seeing the CONNECTED(2) state (or a
-        // natural activation). The AOA session never reached CONNECTED(2),
-        // so there is nothing to activate — do NOT blind-inject.
-        void *cm    = AapConnectionManager_instance();
-        int   state = cm ? AapConnectionManager_session_state(cm) : -1;
-        LOGD("bt16pair: grace window elapsed without state==CONNECTED(2) "
-             "(final state=%d); not injecting", state);
-    }
-
     pthread_mutex_lock(&g_mu);
-    g_activator_running = false;
+    if (g_activator_seq == my_seq) g_activator_running = false;
     pthread_mutex_unlock(&g_mu);
-    LOGD("bt16pair: activator thread exiting (injected=%d)", injected ? 1 : 0);
+    LOGD("bt16pair: activator thread for session #%u exiting (injected=%d)",
+         my_seq, injected ? 1 : 0);
     return nullptr;
 }
 
 void spawn_activator_once(void)
 {
+    const unsigned seq = g_session_seq.load();
+
+    // One activator per session. An activator still waiting for an earlier
+    // session stops by itself and must not block this one.
     pthread_mutex_lock(&g_mu);
-    bool spawn = !g_activator_running;
-    if (spawn) g_activator_running = true;
+    bool spawn = !(g_activator_running && g_activator_seq == seq);
+    if (spawn) {
+        g_activator_running = true;
+        g_activator_seq     = seq;
+    }
     pthread_mutex_unlock(&g_mu);
 
     if (!spawn) {
-        LOGD("bt16pair: activator already in flight; not re-spawning");
+        LOGD("bt16pair: activator already in flight for session #%u; "
+             "not re-spawning", seq);
         return;
     }
 
     pthread_t t;
-    if (preload_thread_create(&t, activator_thread, nullptr) == 0) {
+    if (preload_thread_create(&t, activator_thread,
+            reinterpret_cast<void *>(static_cast<uintptr_t>(seq))) == 0) {
         pthread_detach(t);
         LOGD("bt16pair: spawned deferred pairing-bypass activator");
     } else {
         LOGW("bt16pair: pthread_create failed; clearing single-flight guard");
         pthread_mutex_lock(&g_mu);
-        g_activator_running = false;
+        if (g_activator_seq == seq) g_activator_running = false;
         pthread_mutex_unlock(&g_mu);
     }
 }
@@ -364,4 +467,55 @@ void bt16pair_pre_aap_create_session(void *cb_list)
          "(proj status wrapper)",
          cb_list, kCbListProjSlot, reinterpret_cast<void *>(g_orig_proj_cb),
          reinterpret_cast<void *>(&our_projection_status_cb));
+}
+
+void bt16pair_note_session_start(void)
+{
+    g_consent.store(kConsentUndecided);
+    const unsigned seq = g_session_seq.fetch_add(1) + 1;
+    LOGD("bt16pair: session #%u starting; consent reset", seq);
+}
+
+void bt16pair_note_device_settings(int rc, const void *settings)
+{
+    const uint32_t *s = static_cast<const uint32_t *>(settings);
+    const bt16pair::Consent c = bt16pair::consent_from_device_settings(rc, s);
+    g_consent.store(c);
+    LOGD("bt16pair: device settings rc=0x%x version=%d devCaps=0x%05x -> consent=%s",
+         rc, s ? static_cast<int>(s[bt16pair::kSettingsVersionWord]) : -1,
+         s ? static_cast<unsigned>(s[bt16pair::kSettingsDevCapsWord]) : 0u,
+         consent_name(c));
+}
+
+// The OEM reports the answer to a first-connection dialog to the device
+// registry through this call. It is shared with other projection services in
+// the same process, so the answer is only taken while the Android Auto dialog
+// for the current device is pending. The call itself is always passed on
+// unchanged.
+extern "C" PRELOAD_EXPORT int CDRP_SetConfirmationDialogResult(
+    void *conn, int result, const char *key, unsigned len, void *cb, void *user)
+{
+    typedef int (*real_fn)(void *, int, const char *, unsigned, void *, void *);
+    static real_fn real = nullptr;
+    static void *handle = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        real = reinterpret_cast<real_fn>(resolve_real_symbol(
+            "CDRP_SetConfirmationDialogResult", kCdrpSoname, kCdrpPath,
+            reinterpret_cast<void *>(&CDRP_SetConfirmationDialogResult), &handle));
+        if (!real)
+            LOGE("real CDRP_SetConfirmationDialogResult unresolved");
+    }
+
+    int expected = kConsentPending;
+    if (result == kDialogResultAgreed) {
+        if (g_consent.compare_exchange_strong(expected, kConsentAgreed))
+            LOGD("bt16pair: first-connection dialog: Agree");
+    } else if (result == kDialogResultRefused) {
+        if (g_consent.compare_exchange_strong(expected, kConsentRefused))
+            LOGD("bt16pair: first-connection dialog: Disagree");
+    }
+
+    return real ? real(conn, result, key, len, cb, user) : 0;
 }
